@@ -3,6 +3,7 @@
 from __future__ import annotations
 import dearpygui.dearpygui as dpg
 import numpy as np
+import os
 from typing import Optional, Callable, List, Dict, Any
 from pathlib import Path
 
@@ -69,7 +70,8 @@ class MainWindow:
                         "Original View", width=630, height=550,
                         on_zoom_change=self._on_zoom_change,
                         on_pan_change=self._on_pan_change,
-                        on_pixel_hover=self._on_pixel_hover_original
+                        on_pixel_hover=self._on_pixel_hover_original,
+                        on_file_drop=self._on_file_drop
                     )
                     self.original_view.create_ui(dpg.last_item())
                 
@@ -83,7 +85,8 @@ class MainWindow:
                             "Processed View", width=630, height=530,
                             on_zoom_change=self._on_zoom_change,
                             on_pan_change=self._on_pan_change,
-                            on_pixel_hover=self._on_pixel_hover_processed
+                            on_pixel_hover=self._on_pixel_hover_processed,
+                            on_file_drop=self._on_file_drop
                         )
                         self.processed_view.create_ui(dpg.last_item())
                     
@@ -346,9 +349,17 @@ class MainWindow:
         self.current_file = None
         self.project = None
     
+    def _on_file_drop(self, path: str) -> None:
+        """Handle file dropped onto image view."""
+        if self.model.load_from_file(path):
+            self.current_file = path
+            self._update_status(f"Loaded: {Path(path).name}")
+    
     def _open_image(self) -> None:
-        # Simple file dialog
+        # Simple file dialog - modern with proper size and file filtering
         with dpg.file_dialog(directory_selector=False, show=True, 
+                           width=800, height=500,
+                           default_path=os.path.expanduser("~"),
                            callback=self._file_dialog_callback, 
                            tag="file_dialog_open"):
             pass
@@ -362,6 +373,8 @@ class MainWindow:
     
     def _open_project(self) -> None:
         with dpg.file_dialog(directory_selector=False, show=True,
+                           width=800, height=500,
+                           default_path=os.path.expanduser("~"),
                            callback=self._project_dialog_callback,
                            tag="file_dialog_project_open"):
             pass
@@ -385,7 +398,9 @@ class MainWindow:
     
     def _save_project_as(self) -> None:
         with dpg.file_dialog(directory_selector=False, show=True,
+                           width=800, height=500,
                            default_filename="project.irip",
+                           default_path=os.path.expanduser("~"),
                            callback=self._save_project_dialog_callback,
                            tag="file_dialog_project_save"):
             pass
@@ -400,7 +415,9 @@ class MainWindow:
     
     def _export_png(self) -> None:
         with dpg.file_dialog(directory_selector=False, show=True,
+                           width=800, height=500,
                            default_filename="output.png",
+                           default_path=os.path.expanduser("~"),
                            callback=self._export_png_callback,
                            tag="file_dialog_export_png"):
             pass
@@ -414,6 +431,8 @@ class MainWindow:
     
     def _export_separations(self) -> None:
         with dpg.file_dialog(directory_selector=True, show=True,
+                           width=800, height=500,
+                           default_path=os.path.expanduser("~"),
                            callback=self._export_separations_callback,
                            tag="file_dialog_export_sep"):
             pass

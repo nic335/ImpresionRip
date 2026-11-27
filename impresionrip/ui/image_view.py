@@ -25,13 +25,15 @@ class ImageView:
     def __init__(self, label: str, width: int = 600, height: int = 400,
                  on_zoom_change: Optional[Callable[[float], None]] = None,
                  on_pan_change: Optional[Callable[[float, float], None]] = None,
-                 on_pixel_hover: Optional[Callable[[int, int, Tuple[float, float, float, float]], None]] = None):
+                 on_pixel_hover: Optional[Callable[[int, int, Tuple[float, float, float, float]], None]] = None,
+                 on_file_drop: Optional[Callable[[str], None]] = None):
         self.label = label
         self.width = width
         self.height = height
         self.on_zoom_change = on_zoom_change
         self.on_pan_change = on_pan_change
         self.on_pixel_hover = on_pixel_hover
+        self.on_file_drop = on_file_drop
         
         self.state = ViewState()
         self.texture_tag: Optional[int] = None
@@ -47,39 +49,41 @@ class ImageView:
         self._checkerboard_tag: Optional[int] = None
         
     def create_ui(self, parent: int) -> int:
-        """Create the DPG UI elements."""
-        with dpg.child_window(label=self.label, width=self.width, height=self.height, 
-                              parent=parent, border=True, 
-                              tag=f"{self.label}_window") as window_tag:
-            self.window_tag = window_tag
+        """Create the DPG UI elements inside the parent container."""
+        # Use the parent container directly (it's already a child_window from main_window)
+        self.window_tag = parent
+        
+        # Create checkerboard texture
+        self._create_checkerboard()
+        
+        # Create placeholder texture for initial image (1x1 transparent)
+        with dpg.texture_registry(show=False):
+            self.texture_tag = dpg.add_raw_texture(
+                1, 1, [0.0, 0.0, 0.0, 0.0], format=dpg.mvFormat_Float_rgba
+            )
+        
+        # Drawlist for rendering
+        with dpg.drawlist(width=self.width, height=self.height, 
+                          tag=f"{self.label}_drawlist", parent=parent) as drawlist_tag:
+            self.canvas_tag = drawlist_tag
             
-            # Create checkerboard texture
-            self._create_checkerboard()
+            # Background checkerboard
+            if self._checkerboard_tag:
+                dpg.draw_image(self._checkerboard_tag, (0, 0), (self.width, self.height),
+                               tag=f"{self.label}_bg", parent=drawlist_tag)
             
-            # Create placeholder texture for initial image (1x1 transparent)
-            with dpg.texture_registry(show=False):
-                self.texture_tag = dpg.add_raw_texture(
-                    1, 1, [0.0, 0.0, 0.0, 0.0], format=dpg.mvFormat_Float_rgba
-                )
-            
-            # Drawlist for rendering
-            with dpg.drawlist(width=self.width, height=self.height, 
-                              tag=f"{self.label}_drawlist") as drawlist_tag:
-                self.canvas_tag = drawlist_tag
-                
-                # Background checkerboard
-                if self._checkerboard_tag:
-                    dpg.draw_image(self._checkerboard_tag, (0, 0), (self.width, self.height),
-                                   tag=f"{self.label}_bg", parent=drawlist_tag)
-                
-                # Image (will be updated)
-                self.image_tag = dpg.draw_image(self.texture_tag, (0, 0), (0, 0), 
-                                                tag=f"{self.label}_img", parent=drawlist_tag)
+            # Image (will be updated)
+            self.image_tag = dpg.draw_image(self.texture_tag, (0, 0), (0, 0), 
+                                            tag=f"{self.label}_img", parent=drawlist_tag)
+        
+        # Register drop callback for drag-and-drop on the parent container
+        if self.on_file_drop:
+            dpg.set_item_drop_callback(parent, self._on_file_drop)
         
         # Register handlers
         self._register_handlers()
         
-        return window_tag
+        return parent
     
     def _create_checkerboard(self) -> None:
         """Create checkerboard pattern texture."""
@@ -110,6 +114,30 @@ class ImageView:
                                        callback=self._on_left_drag)
             # Hover for pixel info
             dpg.add_mouse_move_handler(callback=self._on_mouse_move)
+    
+    def _on_file_drop(self, sender, app_data) -> None:
+        """Handle file drop event."""
+        if not self.on_file_drop:
+            return
+        
+        import os
+        
+        # app_data contains the file path(s)
+        paths = app_data if isinstance(app_data, (list, tuple)) else [app_data]
+        
+        for path in paths:
+            if not isinstance(path, str):
+                continue
+            # Normalize path (handle quotes, etc.)
+            path = path.strip().strip('"\'')
+            if os.path.exists(path) and self._is_image_file(path):
+                self.on_file_drop(path)
+                break
+    
+    def _is_image_file(self, path: str) -> bool:
+        """Check if file has an image extension."""
+        ext = path.lower().split('.')[-1]
+        return ext in {'png', 'jpg', 'jpeg', 'tif', 'tiff', 'bmp', 'webp'}
     
     def _on_mouse_wheel(self, sender, app_data) -> None:
         """Handle mouse wheel zoom."""

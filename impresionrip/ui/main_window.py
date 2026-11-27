@@ -355,14 +355,40 @@ class MainWindow:
             self.current_file = path
             self._update_status(f"Loaded: {Path(path).name}")
     
+    def _create_image_file_dialog(self, tag: str, callback) -> None:
+        """Create a file dialog for images with proper extensions."""
+        dpg.file_dialog(directory_selector=False, show=False,
+                       width=800, height=500,
+                       default_path=os.path.expanduser("~"),
+                       callback=callback, tag=tag)
+        # Add image file extensions after dialog is created (next frame)
+        def add_exts():
+            dpg.add_file_extension(".png", parent=tag, color=(255, 255, 255, 255), custom_text="PNG Image")
+            dpg.add_file_extension(".jpg", parent=tag, color=(255, 255, 255, 255), custom_text="JPEG Image")
+            dpg.add_file_extension(".jpeg", parent=tag, color=(255, 255, 255, 255), custom_text="JPEG Image")
+            dpg.add_file_extension(".tif", parent=tag, color=(255, 255, 255, 255), custom_text="TIFF Image")
+            dpg.add_file_extension(".tiff", parent=tag, color=(255, 255, 255, 255), custom_text="TIFF Image")
+            dpg.add_file_extension(".bmp", parent=tag, color=(255, 255, 255, 255), custom_text="BMP Image")
+            dpg.add_file_extension(".webp", parent=tag, color=(255, 255, 255, 255), custom_text="WebP Image")
+            dpg.configure_item(tag, show=True)
+        dpg.set_frame_callback(1, add_exts)
+
+    def _create_project_file_dialog(self, tag: str, callback, save: bool = False) -> None:
+        """Create a file dialog for projects (.irip)."""
+        dpg.file_dialog(directory_selector=False, show=False,
+                       width=800, height=500,
+                       default_path=os.path.expanduser("~"),
+                       callback=callback, tag=tag)
+        if save:
+            dpg.set_value(tag, "project.irip")  # default filename
+        # Add extension after dialog is created (next frame)
+        def add_exts():
+            dpg.add_file_extension(".irip", parent=tag, color=(255, 200, 100, 255), custom_text="ImpresionRip Project")
+            dpg.configure_item(tag, show=True)
+        dpg.set_frame_callback(1, add_exts)
+
     def _open_image(self) -> None:
-        # Simple file dialog - modern with proper size and file filtering
-        with dpg.file_dialog(directory_selector=False, show=True, 
-                           width=800, height=500,
-                           default_path=os.path.expanduser("~"),
-                           callback=self._file_dialog_callback, 
-                           tag="file_dialog_open"):
-            pass
+        self._create_image_file_dialog("file_dialog_open", self._file_dialog_callback)
     
     def _file_dialog_callback(self, sender, app_data) -> None:
         if "file_path_name" in app_data:
@@ -372,12 +398,7 @@ class MainWindow:
                 self._update_status(f"Loaded: {Path(path).name}")
     
     def _open_project(self) -> None:
-        with dpg.file_dialog(directory_selector=False, show=True,
-                           width=800, height=500,
-                           default_path=os.path.expanduser("~"),
-                           callback=self._project_dialog_callback,
-                           tag="file_dialog_project_open"):
-            pass
+        self._create_project_file_dialog("file_dialog_project_open", self._project_dialog_callback)
     
     def _project_dialog_callback(self, sender, app_data) -> None:
         if "file_path_name" in app_data:
@@ -397,13 +418,7 @@ class MainWindow:
             self._save_project_as()
     
     def _save_project_as(self) -> None:
-        with dpg.file_dialog(directory_selector=False, show=True,
-                           width=800, height=500,
-                           default_filename="project.irip",
-                           default_path=os.path.expanduser("~"),
-                           callback=self._save_project_dialog_callback,
-                           tag="file_dialog_project_save"):
-            pass
+        self._create_project_file_dialog("file_dialog_project_save", self._save_project_dialog_callback, save=True)
     
     def _save_project_dialog_callback(self, sender, app_data) -> None:
         if "file_path_name" in app_data:
@@ -414,13 +429,9 @@ class MainWindow:
                 self._update_status(f"Project saved: {Path(path).name}")
     
     def _export_png(self) -> None:
-        with dpg.file_dialog(directory_selector=False, show=True,
-                           width=800, height=500,
-                           default_filename="output.png",
-                           default_path=os.path.expanduser("~"),
-                           callback=self._export_png_callback,
-                           tag="file_dialog_export_png"):
-            pass
+        self._create_image_file_dialog("file_dialog_export_png", self._export_png_callback)
+        # Set default filename for export
+        dpg.set_value("file_dialog_export_png", "output.png")
     
     def _export_png_callback(self, sender, app_data) -> None:
         if "file_path_name" in app_data:

@@ -1,0 +1,40 @@
+{
+  "name": "Procolored VF13 Pro Panda",
+  "manufacturer": "Procolored",
+  "model": "VF13 Pro Panda",
+  "print_width_mm": 300,
+  "print_height_mm": 0,
+  "resolutions": [
+    {"dpi_x": 720, "dpi_y": 1440, "passes": 16, "name": "Quality (16-pass)"},
+    {"dpi_x": 1440, "dpi_y": 1440, "passes": 8, "name": "Speed (8-pass)"}
+  ],
+  "ink_channels": ["C", "M", "Y", "K", "W1", "W2", "V1", "V2", "V3", "V4", "V5", "V6"],
+  "print_sequence": ["W1", "W2", "C", "M", "Y", "K", "V1", "V2", "V3", "V4", "V5", "V6"],
+  "white_ink_defaults": {
+    "w1_enabled": true,
+    "w1_mode": "invaginate",
+    "w1_choke_mm": 0.2,
+    "w2_enabled": true,
+    "w2_mode": "extend",
+    "w2_spread_mm": 0.2,
+    "density_curve": [[0, 0], [0.25, 0.5], [0.5, 0.8], [0.75, 0.95], [1, 1]],
+    "min_threshold": 0.05
+  },
+  "screening_defaults": {
+    "algorithm": "hybrid",
+    "lpi": 85,
+    "angles": {"C": 15, "M": 75, "Y": 0, "K": 45, "W1": 45, "W2": 45, "V": 45},
+    "layers": [
+      {"pattern": "round_dots", "algorithm": "am", "angle": 45, "size": 4, "frequency": 85, "channel": "K", "enabled": true},
+      {"pattern": "round_dots", "algorithm": "am", "angle": 15, "size": 4, "frequency": 85, "channel": "C", "enabled": true},
+      {"pattern": "round_dots", "algorithm": "am", "angle": 75, "size": 4, "frequency": 85, "channel": "M", "enabled": true},
+      {"pattern": "round_dots", "algorithm": "am", "angle": 0, "size": 4, "frequency": 85, "channel": "Y", "enabled": true}
+    ]
+  },
+  "ink_limits_default": {"C": 100, "M": 100, "Y": 90, "K": 100, "W1": 80, "W2": 80, "V": 50, "total": 300},
+  "linearization_default": {"enabled": false, "curves": {}},
+  "maintenance_reminders": ["shake_white", "nozzle_check", "head_clean", "clean_wiper", "clean_capping", "empty_waste", "clean_encoder", "grease_rail"],
+  "supported_software": ["Pro RIP", "PrintExp"],
+  "dongle_required": true,
+  "notes": "UV DTF printer with dual XP600 heads. Requires blue USB dongle for Pro RIP. White choke: W1=invaginate 0.20mm, W2=extend 0.20mm. Print sequence: White -> Color -> Varnish."
+}

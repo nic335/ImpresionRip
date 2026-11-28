@@ -7,6 +7,7 @@ from typing import Optional, Dict, Any, Callable, List
 import weakref
 
 from .filters.base import FilterChain, Filter
+from .output import OutputSettings
 from impresionrip.utils.image_utils import ImageArray, normalize_image, downsample_for_preview, get_image_info
 
 
@@ -40,6 +41,8 @@ class ImageModel:
         self._preview_max_dim: int = 1024
         self._callbacks: List[Callable[[str], None]] = []
         self._processing: bool = False
+        # Final stage: no partial transparency in the output (see core/output.py)
+        self.output: OutputSettings = OutputSettings()
 
     @property
     def original(self) -> Optional[ImageArray]:
@@ -173,7 +176,8 @@ class ImageModel:
         
         self._processing = True
         try:
-            self._processed = self._filter_chain.process(self._original.copy())
+            processed = self._filter_chain.process(self._original.copy())
+            self._processed = self.output.apply(processed)
             self._dirty = False
             self._notify("processed_changed")
         finally:

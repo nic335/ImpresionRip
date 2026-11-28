@@ -1,9 +1,24 @@
-"""Halftone / Screening filter with multiple pattern types."""
+"""Halftone / Screening filter.
+
+Turns tones into real dots for transparent-PNG (DTF) output: every output pixel
+is either a fully opaque dot (keeping its original color) or completely empty
+(alpha 0). There is no partial transparency in the result.
+
+Each layer is one screen:
+  * source   - what decides dot size: darkness, lightness, opacity, or a C/M/Y/K
+               separation of the color (always multiplied by the pixel's opacity,
+               so transparent areas stay empty)
+  * pattern  - dot / line shape (spot function)
+  * algorithm- AM (classic grid), FM (stochastic), hybrid
+  * angle, frequency (LPI) at the filter's DPI, size (grain for FM / Bayer)
+Several layers combine as a union: a pixel is opaque if any layer puts ink there.
+"""
 
 from __future__ import annotations
+import json
 import numpy as np
 from dataclasses import dataclass
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Tuple
 from enum import Enum
 
 from .base import Filter, FilterParameter, register_filter
@@ -14,6 +29,7 @@ class HalftonePattern(Enum):
     """Halftone pattern types."""
     ROUND_DOTS = "round_dots"
     SQUARE_DOTS = "square_dots"
+    DIAMOND_DOTS = "diamond_dots"
     LINES_H = "lines_h"
     LINES_V = "lines_v"
     LINES_D45 = "lines_d45"
@@ -25,162 +41,149 @@ class HalftonePattern(Enum):
 
 class ScreeningAlgorithm(Enum):
     """Screening algorithm types."""
-    AM = "am"  # Amplitude Modulation (traditional dots)
-    FM = "fm"  # Frequency Modulation (stochastic)
-    HYBRID = "hybrid"  # AM + FM
-    ERROR_DIFFUSION = "error_diffusion"  # Floyd-Steinberg etc.
+    AM = "am"  # Amplitude Modulation (dot size varies on a fixed grid)
+    FM = "fm"  # Frequency Modulation (stochastic, dot count varies)
+    HYBRID = "hybrid"  # AM grid with stochastic jitter
+    ERROR_DIFFUSION = "error_diffusion"  # currently rendered with the FM screen
+
+
+# What a layer screens. Old projects used channel letters; map them here.
+SOURCES = ["darkness", "lightness", "opacity", "C", "M", "Y", "K"]
+_LEGACY_SOURCE = {"all": "opacity", "A": "opacity", "W": "opacity", "R": "C", "G": "M", "B": "Y"}
+
+
+def _normalize_source(value: str) -> str:
+    if value in SOURCES:
+        return value
+    if value in _LEGACY_SOURCE:
+        return _LEGACY_SOURCE[value]
+    if value.upper() in ("C", "M", "Y", "K"):
+        return value.upper()
+    if value.lower() in SOURCES:
+        return value.lower()
+    return "darkness"
 
 
 @dataclass
 class HalftoneLayer:
-    """A single halftone layer configuration."""
+    """A single halftone screen."""
     pattern: HalftonePattern = HalftonePattern.ROUND_DOTS
     algorithm: ScreeningAlgorithm = ScreeningAlgorithm.AM
     angle: float = 45.0  # degrees
-    size: float = 4.0  # dot/line size in pixels
-    frequency: float = 85.0  # LPI (lines per inch)
-    channel: str = "K"  # C, M, Y, K, W, or "all"
+    size: float = 2.0  # grain size in px (FM / Bayer)
+    frequency: float = 45.0  # LPI (lines per inch) at the filter DPI
+    channel: str = "darkness"  # source, see SOURCES
     enabled: bool = True
-    threshold_curve: List[List[float]] = None  # [[input, output], ...] 0-1
-    
+    threshold_curve: List[List[float]] = None  # tone curve [[in, out], ...] 0-1
+
     def __post_init__(self):
         if self.threshold_curve is None:
-            self.threshold_curve = [[0, 0], [0.5, 0.5], [1, 1]]
+            self.threshold_curve = [[0, 0], [1, 1]]
+        self.channel = _normalize_source(str(self.channel))
+
+    def to_dict(self) -> dict:
+        return {"pattern": self.pattern.value, "algorithm": self.algorithm.value,
+                "angle": float(self.angle), "size": float(self.size),
+                "frequency": float(self.frequency), "channel": self.channel,
+                "enabled": bool(self.enabled), "threshold_curve": self.threshold_curve}
+
+    @classmethod
+    def from_dict(cls, l: dict) -> "HalftoneLayer":
+        return cls(pattern=HalftonePattern(l.get("pattern", "round_dots")),
+                   algorithm=ScreeningAlgorithm(l.get("algorithm", "am")),
+                   angle=float(l.get("angle", 45.0)), size=float(l.get("size", 2.0)),
+                   frequency=float(l.get("frequency", 45.0)),
+                   channel=l.get("channel", "darkness"), enabled=bool(l.get("enabled", True)),
+                   threshold_curve=l.get("threshold_curve", [[0, 0], [1, 1]]))
+
+
+# Spot functions on a unit cell (u, v in [-0.5, 0.5)); lower value = inked first.
+_SPOT = {
+    HalftonePattern.ROUND_DOTS: lambda u, v: u * u + v * v,
+    HalftonePattern.SQUARE_DOTS: lambda u, v: np.maximum(np.abs(u), np.abs(v)),
+    HalftonePattern.DIAMOND_DOTS: lambda u, v: np.abs(u) + np.abs(v),
+    HalftonePattern.LINES_H: lambda u, v: np.abs(v),
+    HalftonePattern.LINES_V: lambda u, v: np.abs(u),
+    HalftonePattern.LINES_D45: lambda u, v: np.abs(((u + v + 0.5) % 1.0) - 0.5),
+    HalftonePattern.LINES_D135: lambda u, v: np.abs(((u - v + 0.5) % 1.0) - 0.5),
+    HalftonePattern.CROSS_HATCH: lambda u, v: np.minimum(np.abs(u), np.abs(v)),
+}
+
+_BAYER8 = np.array([
+    [0, 32, 8, 40, 2, 34, 10, 42], [48, 16, 56, 24, 50, 18, 58, 26],
+    [12, 44, 4, 36, 14, 46, 6, 38], [60, 28, 52, 20, 62, 30, 54, 22],
+    [3, 35, 11, 43, 1, 33, 9, 41], [51, 19, 59, 27, 49, 17, 57, 25],
+    [15, 47, 7, 39, 13, 45, 5, 37], [63, 31, 55, 23, 61, 29, 53, 21],
+], dtype=np.float32)
+
+
+def _spot_to_threshold(pattern: HalftonePattern):
+    """Build a function mapping spot values to a threshold 0-1 equal to the inked
+    area fraction, so a coverage of 30% gives exactly 30% ink in every cell."""
+    n = 512
+    g = (np.arange(n, dtype=np.float32) + 0.5) / n - 0.5
+    uu, vv = np.meshgrid(g, g)
+    samples = np.sort(_SPOT[pattern](uu, vv).ravel())
+
+    def to_threshold(spot: np.ndarray) -> np.ndarray:
+        return (np.searchsorted(samples, spot.ravel()).reshape(spot.shape) / samples.size
+                ).astype(np.float32)
+    return to_threshold
 
 
 @register_filter
 class HalftoneFilter(Filter):
-    """Advanced halftone filter with multiple patterns and algorithms."""
-    
+    """Halftone filter producing binary (dot / empty) output."""
+
     FILTER_TYPE = "halftone"
     DISPLAY_NAME = "Halftone / Screening"
-    DESCRIPTION = "Create halftone patterns for fabric printing (dots, lines, cross-hatch, stochastic)"
-    
+    DESCRIPTION = ("Converts tones into dots. Every pixel becomes a solid dot or fully "
+                   "transparent - no partial transparency in the exported PNG.")
+
     PARAMETERS = [
-        FilterParameter(
-            name="layers_json",
-            label="Layers",
-            param_type="json",
-            default="[]",
-            description="JSON serialized halftone layers"
-        ),
-        FilterParameter(
-            name="global_angle",
-            label="Global Angle",
-            param_type="float",
-            default=45.0,
-            min_value=0.0,
-            max_value=360.0,
-            step=1.0,
-            description="Global rotation angle for all layers"
-        ),
-        FilterParameter(
-            name="global_size",
-            label="Global Size",
-            param_type="float",
-            default=4.0,
-            min_value=0.5,
-            max_value=50.0,
-            step=0.5,
-            description="Global dot/line size multiplier"
-        ),
-        FilterParameter(
-            name="ink_limit",
-            label="Ink Limit %",
-            param_type="float",
-            default=100.0,
-            min_value=0.0,
-            max_value=100.0,
-            step=1.0,
-            description="Maximum ink coverage percentage"
-        ),
-        FilterParameter(
-            name="anti_alias",
-            label="Anti-aliasing",
-            param_type="bool",
-            default=True,
-            description="Smooth pattern edges"
-        ),
-        FilterParameter(
-            name="preserve_highlights",
-            label="Preserve Highlights",
-            param_type="bool",
-            default=True,
-            description="Keep bright areas from clipping"
-        ),
+        FilterParameter(name="layers_json", label="Layers", param_type="json", default="[]",
+                        description="JSON serialized halftone layers"),
+        FilterParameter(name="dpi", label="Print DPI", param_type="int", default=300,
+                        min_value=72, max_value=1440,
+                        description="Resolution the image will be printed at; sets how many "
+                                    "pixels one halftone cell is (DPI / LPI)"),
+        FilterParameter(name="global_angle", label="Extra Angle", param_type="float", default=0.0,
+                        min_value=0.0, max_value=360.0, step=1.0,
+                        description="Rotation added to every layer's angle"),
+        FilterParameter(name="min_dot", label="Min Dot %", param_type="float", default=3.0,
+                        min_value=0.0, max_value=50.0, step=0.5,
+                        description="Coverage below this becomes empty (no tiny unprintable dots)"),
+        FilterParameter(name="solid_above", label="Solid Above %", param_type="float", default=97.0,
+                        min_value=50.0, max_value=100.0, step=0.5,
+                        description="Coverage above this becomes solid (no pinholes)"),
+        FilterParameter(name="ink_limit", label="Max Coverage %", param_type="float", default=100.0,
+                        min_value=0.0, max_value=100.0, step=1.0,
+                        description="Scales all coverage down (thinner dots overall)"),
+        FilterParameter(name="invert", label="Invert", param_type="bool", default=False,
+                        description="Swap dots and gaps"),
     ]
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        import json
-        layers_json = self._params.get("layers_json", "[]")
+        self._layers: List[HalftoneLayer] = []
         try:
-            layers_data = json.loads(layers_json)
-            self._layers: List[HalftoneLayer] = [
-                HalftoneLayer(
-                    pattern=HalftonePattern(l.get("pattern", "round_dots")),
-                    algorithm=ScreeningAlgorithm(l.get("algorithm", "am")),
-                    angle=l.get("angle", 45.0),
-                    size=l.get("size", 4.0),
-                    frequency=l.get("frequency", 85.0),
-                    channel=l.get("channel", "K"),
-                    enabled=l.get("enabled", True),
-                    threshold_curve=l.get("threshold_curve", [[0, 0], [0.5, 0.5], [1, 1]])
-                )
-                for l in layers_data
-            ]
-            # If no layers loaded, create default
-            if not self._layers:
-                self._layers = [
-                    HalftoneLayer(
-                        pattern=HalftonePattern.ROUND_DOTS,
-                        algorithm=ScreeningAlgorithm.AM,
-                        angle=45.0,
-                        size=4.0,
-                        frequency=85.0,
-                        channel="K",
-                        enabled=True
-                    )
-                ]
-        except:
-            # Default: single round dot layer for K channel
-            self._layers = [
-                HalftoneLayer(
-                    pattern=HalftonePattern.ROUND_DOTS,
-                    algorithm=ScreeningAlgorithm.AM,
-                    angle=45.0,
-                    size=4.0,
-                    frequency=85.0,
-                    channel="K",
-                    enabled=True
-                )
-            ]
+            self._layers = [HalftoneLayer.from_dict(l)
+                            for l in json.loads(self._params.get("layers_json", "[]"))]
+        except Exception:
+            self._layers = []
+        if not self._layers:
+            self._layers = [HalftoneLayer()]
         self._update_layers_json()
 
+    # ---------------------------------------------------------------- layers
     def _update_layers_json(self) -> None:
-        """Sync layers to JSON parameter."""
-        import json
-        self._params["layers_json"] = json.dumps([
-            {
-                "pattern": l.pattern.value,
-                "algorithm": l.algorithm.value,
-                "angle": l.angle,
-                "size": l.size,
-                "frequency": l.frequency,
-                "channel": l.channel,
-                "enabled": l.enabled,
-                "threshold_curve": l.threshold_curve
-            }
-            for l in self._layers
-        ])
+        self._params["layers_json"] = json.dumps([l.to_dict() for l in self._layers])
 
     def add_layer(self, layer: HalftoneLayer) -> None:
-        """Add a halftone layer."""
         self._layers.append(layer)
         self._update_layers_json()
 
     def remove_layer(self, index: int) -> bool:
-        """Remove layer at index."""
         if 0 <= index < len(self._layers):
             self._layers.pop(index)
             self._update_layers_json()
@@ -197,256 +200,122 @@ class HalftoneFilter(Filter):
             return True
         return False
 
-    def process(self, image: np.ndarray) -> np.ndarray:
-        """Apply halftone screening to image."""
-        if not self.enabled or not self._layers:
-            return image
-        
-        image = normalize_image(image)
+    # ---------------------------------------------------------------- processing
+    @staticmethod
+    def _coverage(image: np.ndarray, source: str) -> np.ndarray:
+        """Ink coverage 0-1 per pixel for a source (times opacity)."""
+        rgb = image[:, :, :3]
+        alpha = image[:, :, 3] if image.shape[2] >= 4 else np.ones(image.shape[:2], np.float32)
+        lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
+        if source == "opacity":
+            cov = np.ones_like(lum)
+        elif source == "lightness":
+            cov = lum
+        elif source == "darkness":
+            cov = 1.0 - lum
+        else:
+            k = 1.0 - rgb.max(axis=2)
+            if source == "K":
+                cov = k
+            else:
+                ch = {"C": 0, "M": 1, "Y": 2}[source]
+                cov = (1.0 - rgb[:, :, ch] - k) / np.maximum(1.0 - k, 1e-4)
+        return np.clip(cov, 0.0, 1.0) * alpha
+
+    def _threshold_map(self, layer: HalftoneLayer, h: int, w: int) -> np.ndarray:
+        """Threshold 0-1 per pixel: ink where coverage > threshold."""
+        dpi = float(self._params.get("dpi", 300))
+        cell = max(2.0, dpi / max(layer.frequency, 1.0))  # pixels per halftone cell
+        angle = np.deg2rad(layer.angle + float(self._params.get("global_angle", 0.0)))
+        y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+        xr = x * np.cos(angle) + y * np.sin(angle)
+        yr = -x * np.sin(angle) + y * np.cos(angle)
+
+        algorithm = layer.algorithm
+        pattern = layer.pattern
+        if pattern == HalftonePattern.FM_STOCHASTIC or algorithm in (
+                ScreeningAlgorithm.FM, ScreeningAlgorithm.ERROR_DIFFUSION):
+            return self._fm_map(h, w, layer.size)
+        if pattern == HalftonePattern.BAYER:
+            grain = max(1.0, layer.size)
+            bx = (np.floor(xr / grain) % 8).astype(np.int32)
+            by = (np.floor(yr / grain) % 8).astype(np.int32)
+            return (_BAYER8[by, bx] + 0.5) / 64.0
+
+        u = (xr / cell) % 1.0 - 0.5
+        v = (yr / cell) % 1.0 - 0.5
+        t = _spot_to_threshold(pattern)(_SPOT[pattern](u, v))
+        if algorithm == ScreeningAlgorithm.HYBRID:
+            t = np.clip(t + (self._fm_map(h, w, 1.0) - 0.5) * 0.15, 0.0, 1.0)
+        return t
+
+    @staticmethod
+    def _fm_map(h: int, w: int, grain: float) -> np.ndarray:
+        """Stochastic threshold map, uniformly distributed 0-1 (deterministic)."""
+        from scipy.ndimage import gaussian_filter
+        rng = np.random.default_rng(42)
+        noise = rng.random((h, w), dtype=np.float32)
+        if grain > 1.0:
+            # Cluster the noise: high-pass to keep it blue-ish, then low-pass to grain size
+            noise = noise - gaussian_filter(noise, sigma=grain * 2)
+            noise = gaussian_filter(noise, sigma=grain / 2)
+        # Rank-normalize so coverage maps to exact ink fraction
+        ranks = np.empty(noise.size, dtype=np.float32)
+        ranks[np.argsort(noise.ravel(), kind="stable")] = np.arange(noise.size, dtype=np.float32)
+        return ((ranks + 0.5) / noise.size).reshape(h, w)
+
+    def _prepare_coverage(self, cov: np.ndarray, layer: HalftoneLayer) -> np.ndarray:
+        curve = layer.threshold_curve or [[0, 0], [1, 1]]
+        if len(curve) >= 2:
+            cov = np.interp(cov, [p[0] for p in curve], [p[1] for p in curve]).astype(np.float32)
+        cov = cov * float(self._params.get("ink_limit", 100.0)) / 100.0
+        min_dot = float(self._params.get("min_dot", 3.0)) / 100.0
+        solid = float(self._params.get("solid_above", 97.0)) / 100.0
+        cov = np.where(cov < min_dot, 0.0, cov)
+        cov = np.where(cov >= solid, 1.0, cov)
+        return cov.astype(np.float32)
+
+    def compute_ink(self, image: np.ndarray) -> np.ndarray:
+        """Boolean ink mask (True = dot) for the whole layer stack."""
         h, w = image.shape[:2]
-        result = image.copy()
-        
-        # Get luminance for screening
-        # Use standard luminance formula
-        lum = (0.2126 * image[:, :, 0] + 
-               0.7152 * image[:, :, 1] + 
-               0.0722 * image[:, :, 2])
-        
-        # Process each layer
+        ink = np.zeros((h, w), dtype=bool)
         for layer in self._layers:
             if not layer.enabled:
                 continue
-            
-            # Determine which channels this layer affects
-            channels = self._get_channels(layer.channel, image.shape[2])
-            
-            for ch in channels:
-                channel_data = image[:, :, ch]
-                
-                # Generate halftone pattern
-                pattern = self._generate_pattern(
-                    lum, layer, (h, w), ch
-                )
-                
-                # Apply threshold curve
-                pattern = self._apply_threshold_curve(pattern, layer.threshold_curve)
-                
-                # Apply ink limit
-                ink_limit = self._params.get("ink_limit", 100.0) / 100.0
-                pattern = np.clip(pattern * ink_limit, 0, 1)
-                
-                # Combine with channel (multiply for screening effect)
-                result[:, :, ch] = channel_data * pattern
-        
-        # Preserve alpha
-        if image.shape[2] == 4:
-            result[:, :, 3] = image[:, :, 3]
-        
+            cov = self._prepare_coverage(self._coverage(image, layer.channel), layer)
+            if not cov.any():
+                continue
+            ink |= cov > self._threshold_map(layer, h, w)
+        if self._params.get("invert", False):
+            alpha = image[:, :, 3] if image.shape[2] >= 4 else np.ones((h, w), np.float32)
+            ink = ~ink & (alpha > 0.0)
+        return ink
+
+    def process(self, image: np.ndarray) -> np.ndarray:
+        """Apply halftone screening: dots keep their color, everything else is empty."""
+        if not self.enabled or not any(l.enabled for l in self._layers):
+            return image
+        image = normalize_image(image)
+        if image.shape[2] == 3:
+            image = np.concatenate([image, np.ones(image.shape[:2] + (1,), np.float32)], axis=2)
+        result = image.astype(np.float32, copy=True)
+        ink = self.compute_ink(image)
+        result[:, :, 3] = ink.astype(np.float32)
+        result[~ink] = 0.0  # empty pixels carry no color or extra ink (W1/W2...)
         return result
 
-    def _get_channels(self, channel_spec: str, num_channels: int) -> List[int]:
-        """Parse channel specification to list of channel indices."""
-        channel_map = {"R": 0, "G": 1, "B": 2, "C": 0, "M": 1, "Y": 2, "K": 3, "W": 3, "A": 3}
-        if channel_spec.lower() == "all":
-            return list(range(min(3, num_channels)))  # RGB only
-        elif channel_spec.upper() in channel_map:
-            idx = channel_map[channel_spec.upper()]
-            return [idx] if idx < num_channels else []
-        return []
-
-    def _generate_pattern(self, luminance: np.ndarray, layer: HalftoneLayer, 
-                          shape: Tuple[int, int], channel: int) -> np.ndarray:
-        """Generate halftone pattern for a layer."""
-        h, w = shape
-        angle = np.deg2rad(layer.angle + self._params.get("global_angle", 0))
-        size = layer.size * self._params.get("global_size", 1.0)
-        freq = layer.frequency
-        
-        # Create coordinate grids
-        y, x = np.mgrid[0:h, 0:w]
-        
-        # Rotate coordinates
-        cx, cy = w / 2, h / 2
-        x_rot = (x - cx) * np.cos(angle) - (y - cy) * np.sin(angle)
-        y_rot = (x - cx) * np.sin(angle) + (y - cy) * np.cos(angle)
-        
-        pattern = np.zeros((h, w), dtype=np.float32)
-        
-        if layer.pattern in (HalftonePattern.ROUND_DOTS, HalftonePattern.SQUARE_DOTS):
-            pattern = self._generate_dots(x_rot, y_rot, size, freq, layer.pattern)
-        elif layer.pattern in (HalftonePattern.LINES_H, HalftonePattern.LINES_V, 
-                               HalftonePattern.LINES_D45, HalftonePattern.LINES_D135):
-            pattern = self._generate_lines(x_rot, y_rot, size, freq, layer.pattern)
-        elif layer.pattern == HalftonePattern.CROSS_HATCH:
-            pattern = self._generate_cross_hatch(x_rot, y_rot, size, freq)
-        elif layer.pattern == HalftonePattern.BAYER:
-            pattern = self._generate_bayer(x_rot, y_rot, size)
-        elif layer.pattern == HalftonePattern.FM_STOCHASTIC:
-            pattern = self._generate_fm_stochastic(luminance, size, freq)
-        
-        # Apply anti-aliasing if enabled
-        if self._params.get("anti_alias", True):
-            pattern = self._anti_alias_pattern(pattern)
-        
-        return pattern
-
-    def _generate_dots(self, x: np.ndarray, y: np.ndarray, 
-                       size: float, freq: float, pattern_type: HalftonePattern) -> np.ndarray:
-        """Generate round or square dot pattern."""
-        # Calculate dot spacing from frequency (LPI -> pixels per dot)
-        # Assuming 300 DPI reference
-        dpi = 300
-        spacing = dpi / freq
-        
-        # Create grid
-        grid_x = np.round(x / spacing) * spacing
-        grid_y = np.round(y / spacing) * spacing
-        
-        # Distance from grid centers
-        dx = x - grid_x
-        dy = y - grid_y
-        dist = np.sqrt(dx**2 + dy**2)
-        
-        if pattern_type == HalftonePattern.ROUND_DOTS:
-            # Round dots - distance from center
-            radius = size / 2
-            pattern = 1.0 - np.clip(dist / radius, 0, 1)
-        else:
-            # Square dots
-            half_size = size / 2
-            pattern = (np.abs(dx) <= half_size) & (np.abs(dy) <= half_size)
-            pattern = pattern.astype(np.float32)
-        
-        return pattern
-
-    def _generate_lines(self, x: np.ndarray, y: np.ndarray,
-                        size: float, freq: float, pattern_type: HalftonePattern) -> np.ndarray:
-        """Generate line patterns."""
-        dpi = 300
-        spacing = dpi / freq
-        
-        if pattern_type == HalftonePattern.LINES_H:
-            # Horizontal lines - vary in Y
-            pos = np.mod(y, spacing)
-            pattern = 1.0 - np.clip(np.abs(pos - spacing/2) / (size/2), 0, 1)
-        elif pattern_type == HalftonePattern.LINES_V:
-            # Vertical lines - vary in X
-            pos = np.mod(x, spacing)
-            pattern = 1.0 - np.clip(np.abs(pos - spacing/2) / (size/2), 0, 1)
-        elif pattern_type == HalftonePattern.LINES_D45:
-            # Diagonal 45°
-            pos = np.mod(x + y, spacing * np.sqrt(2))
-            pattern = 1.0 - np.clip(np.abs(pos - spacing*np.sqrt(2)/2) / (size/2), 0, 1)
-        else:  # LINES_D135
-            pos = np.mod(x - y, spacing * np.sqrt(2))
-            pattern = 1.0 - np.clip(np.abs(pos - spacing*np.sqrt(2)/2) / (size/2), 0, 1)
-        
-        return pattern
-
-    def _generate_cross_hatch(self, x: np.ndarray, y: np.ndarray,
-                              size: float, freq: float) -> np.ndarray:
-        """Generate cross-hatch (two line angles)."""
-        lines1 = self._generate_lines(x, y, size, freq, HalftonePattern.LINES_D45)
-        lines2 = self._generate_lines(x, y, size, freq, HalftonePattern.LINES_D135)
-        # Combine - multiply for intersection effect
-        return lines1 * lines2
-
-    def _generate_bayer(self, x: np.ndarray, y: np.ndarray, size: float) -> np.ndarray:
-        """Generate Bayer matrix dithering pattern."""
-        # 8x8 Bayer matrix
-        bayer_8 = np.array([
-            [0, 32, 8, 40, 2, 34, 10, 42],
-            [48, 16, 56, 24, 50, 18, 58, 26],
-            [12, 44, 4, 36, 14, 46, 6, 38],
-            [60, 28, 52, 20, 62, 30, 54, 22],
-            [3, 35, 11, 43, 1, 33, 9, 41],
-            [51, 19, 59, 27, 49, 17, 57, 25],
-            [15, 47, 7, 39, 13, 45, 5, 37],
-            [63, 31, 55, 23, 61, 29, 53, 21],
-        ]) / 64.0
-        
-        h, w = x.shape
-        pattern = np.zeros((h, w), dtype=np.float32)
-        
-        # Tile bayer matrix
-        for i in range(8):
-            for j in range(8):
-                mask = (np.mod(np.floor(y), 8) == i) & (np.mod(np.floor(x), 8) == j)
-                pattern[mask] = bayer_8[i, j]
-        
-        # Scale by size
-        threshold = size / 10.0
-        return (pattern < threshold).astype(np.float32)
-
-    def _generate_fm_stochastic(self, luminance: np.ndarray, size: float, freq: float) -> np.ndarray:
-        """Generate FM stochastic screening (blue noise approximation)."""
-        h, w = luminance.shape
-        # Use blue noise pattern (simplified - use random with blue noise characteristics)
-        np.random.seed(42)  # Deterministic
-        noise = np.random.rand(h, w).astype(np.float32)
-        
-        # Apply simple blue noise filtering (difference of Gaussians)
-        from scipy.ndimage import gaussian_filter
-        blur1 = gaussian_filter(noise, sigma=size/2)
-        blur2 = gaussian_filter(noise, sigma=size)
-        blue_noise = blur1 - blur2 * 0.5
-        blue_noise = (blue_noise - blue_noise.min()) / (blue_noise.max() - blue_noise.min())
-        
-        # Threshold by luminance
-        return (blue_noise < luminance).astype(np.float32)
-
-    def _apply_threshold_curve(self, pattern: np.ndarray, 
-                               curve: List[List[float]]) -> np.ndarray:
-        """Apply threshold curve to pattern."""
-        if not curve or len(curve) < 2:
-            return pattern
-        
-        # Simple linear interpolation of curve
-        x_vals = [p[0] for p in curve]
-        y_vals = [p[1] for p in curve]
-        
-        # Apply curve: input pattern value -> output
-        return np.interp(pattern, x_vals, y_vals)
-
-    def _anti_alias_pattern(self, pattern: np.ndarray) -> np.ndarray:
-        """Apply anti-aliasing to pattern edges."""
-        from scipy.ndimage import gaussian_filter
-        return gaussian_filter(pattern, sigma=0.5)
-
+    # ---------------------------------------------------------------- serialization
     def serialize(self) -> dict:
         data = super().serialize()
-        data["layers"] = [
-            {
-                "pattern": l.pattern.value,
-                "algorithm": l.algorithm.value,
-                "angle": l.angle,
-                "size": l.size,
-                "frequency": l.frequency,
-                "channel": l.channel,
-                "enabled": l.enabled,
-                "threshold_curve": l.threshold_curve
-            }
-            for l in self._layers
-        ]
+        data["layers"] = [l.to_dict() for l in self._layers]
         return data
 
     @classmethod
     def deserialize(cls, data: dict) -> 'HalftoneFilter':
-        layers_data = data.pop("layers", [])
+        # Don't mutate `data` - undo history re-uses these dicts
         filter_obj = cls(**data.get("params", {}))
         filter_obj.enabled = data.get("enabled", True)
-        filter_obj._layers = [
-            HalftoneLayer(
-                pattern=HalftonePattern(l["pattern"]),
-                algorithm=ScreeningAlgorithm(l.get("algorithm", "am")),
-                angle=l["angle"],
-                size=l["size"],
-                frequency=l["frequency"],
-                channel=l["channel"],
-                enabled=l["enabled"],
-                threshold_curve=l.get("threshold_curve", [[0, 0], [0.5, 0.5], [1, 1]])
-            )
-            for l in layers_data
-        ]
-        filter_obj._update_layers_json()
+        if data.get("layers"):
+            filter_obj._layers = [HalftoneLayer.from_dict(l) for l in data["layers"]]
+            filter_obj._update_layers_json()
         return filter_obj

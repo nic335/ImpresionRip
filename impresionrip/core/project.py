@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Dict, Any, Optional, List
 from pathlib import Path
 
+from .output import OutputSettings
 from .image_model import ImageModel, ImageMetadata
 from .filters.base import FilterChain, FILTER_REGISTRY, Filter
 
@@ -108,6 +109,7 @@ class Project:
         self.layout = LayoutSettings()
         self.filters: List[Dict[str, Any]] = []
         self.custom_data: Dict[str, Any] = {}
+        self.output = OutputSettings()
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert project to dictionary for JSON serialization."""
@@ -130,6 +132,7 @@ class Project:
             "linearization": asdict(self.linearization),
             "layout": asdict(self.layout),
             "filters": self.filters,
+            "output": self.output.to_dict(),
             "custom_data": self.custom_data,
         }
 
@@ -173,6 +176,7 @@ class Project:
         project.layout = LayoutSettings(**data.get("layout", {}))
         project.filters = data.get("filters", [])
         project.custom_data = data.get("custom_data", {})
+        project.output = OutputSettings.from_dict(data.get("output", {}))
         
         return project
 
@@ -209,6 +213,8 @@ class Project:
                 filter_class = FILTER_REGISTRY.get(filter_type, Filter)
                 model.filter_chain.add_filter(filter_class.deserialize(filter_data))
             
+            model.output = OutputSettings.from_dict(self.output.to_dict())
+
             # Force reprocess
             model.force_reprocess()
             return True
@@ -230,6 +236,7 @@ class Project:
         
         # Save filter chain
         project.filters = model.filter_chain.serialize()
+        project.output = OutputSettings.from_dict(model.output.to_dict())
         
         return project
 

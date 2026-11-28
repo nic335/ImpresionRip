@@ -43,7 +43,7 @@ class PrinterProfile:
     
     def save(self, path: str) -> bool:
         try:
-            with open(path, 'w') as f:
+            with open(path, 'w', encoding='utf-8') as f:
                 f.write(self.to_json())
             return True
         except Exception as e:
@@ -53,7 +53,7 @@ class PrinterProfile:
     @classmethod
     def load(cls, path: str) -> Optional['PrinterProfile']:
         try:
-            with open(path, 'r') as f:
+            with open(path, 'r', encoding='utf-8') as f:
                 return cls.from_json(f.read())
         except Exception as e:
             print(f"Error loading printer profile: {e}")

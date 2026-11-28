@@ -4,553 +4,809 @@ from __future__ import annotations
 import dearpygui.dearpygui as dpg
 import numpy as np
 import os
-from typing import Optional, Callable, List, Dict, Any
+import time
+import traceback
+from typing import Optional, List, Any, Callable, Sequence
 from pathlib import Path
 
-from impresionrip.core import (ImageModel, Project, create_project_from_image, 
-                  export_png, export_separations, export_project_package,
-                  get_builtin_profiles, VF13_PRO_PANDA)
+from impresionrip.core import (ImageModel, Project, export_png, export_separations,
+                               get_builtin_profiles, PrinterProfile)
 from impresionrip.core.filters import (ColorTransparencyFilter, HalftoneFilter, WhiteInkFilter,
-                          SharpeningFilter, NoiseReductionFilter, InkLimitingFilter)
+                                       SharpeningFilter, NoiseReductionFilter, InkLimitingFilter,
+                                       LinearizationFilter)
 from impresionrip.ui.image_view import ImageView
-from impresionrip.ui.controls import create_filter_panel
-from impresionrip.utils.image_utils import load_image, image_to_base64
+from impresionrip.ui.controls import create_filter_panel, ColorTransparencyPanel, FILTER_MODIFIED
+from impresionrip.ui.project_dialog import WorkflowWizard
+from impresionrip.core.filters.color_transparency import detect_background_color, sample_color
+
+
+IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"]
+
+ADDABLE_FILTERS = [
+    ("Color Transparency", ColorTransparencyFilter),
+    ("Halftone / Screening", HalftoneFilter),
+    ("White Ink Underbase", WhiteInkFilter),
+    ("Sharpening", SharpeningFilter),
+    ("Noise Reduction", NoiseReductionFilter),
+    ("Ink Limiting", InkLimitingFilter),
+    ("Linearization", LinearizationFilter),
+]
+
+# Seconds to wait after the last change before reprocessing (keeps sliders responsive)
+REPROCESS_DEBOUNCE = 0.15
+SIDEBAR_WIDTH = 470
+
+
+def _ensure_extension(path: str, ext: str) -> str:
+    """Make sure a save path ends with ext (DPG can append '.*' from the filter)."""
+    if path.endswith(".*"):
+        path = path[:-2]
+    if not path.lower().endswith(ext):
+        path += ext
+    return path
 
 
 class MainWindow:
     """Main application window."""
-    
+
     def __init__(self):
         self.model = ImageModel()
         self.project: Optional[Project] = None
-        self.current_file: Optional[str] = None
-        
+        self.current_file: Optional[str] = None      # last opened image
+        self.project_path: Optional[str] = None      # where the project is saved
+        self.printer_profile: Optional[PrinterProfile] = None
+
         # UI components
         self.original_view: Optional[ImageView] = None
         self.processed_view: Optional[ImageView] = None
         self.filter_panels: List = []
-        
+        self.wizard: Optional[WorkflowWizard] = None
+
         # State
         self.sync_views: bool = True
         self.eyedropper_active: bool = False
         self.eyedropper_target_filter: int = -1
-        
+        self._needs_refresh: bool = False
+        self._needs_panel_rebuild: bool = False
+        self._last_change: float = 0.0
+        self._syncing: bool = False
+        self._snapshot_pending: bool = False  # record slider changes for undo
+
         # DPG tags
         self.primary_window_tag = "primary_window"
         self.status_bar_tag = "status_bar"
         self.filter_list_tag = "filter_list"
-        
+
+    # ------------------------------------------------------------------ UI build
     def create_ui(self) -> None:
         """Create the complete UI."""
-        # Viewport
         dpg.create_viewport(title="ImpresionRip - Fabric Printing Processor",
-                          width=1400, height=900, resizable=True)
-        
-        # Theme
+                            width=1400, height=900, resizable=True)
         self._setup_theme()
-        
-        # Main window
+
         with dpg.window(label="ImpresionRip", tag=self.primary_window_tag,
-                       no_close=True, no_collapse=True, no_move=True,
-                       no_resize=True, no_title_bar=True,
-                       menubar=True) as main_window:
-            
-            # Menu bar
+                        no_close=True, no_collapse=True, no_move=True,
+                        no_resize=True, no_title_bar=True, menubar=True):
             self._create_menu_bar()
-            
-            # Toolbar
             self._create_toolbar()
-            
-            # Main content area - horizontal split
+
             with dpg.group(horizontal=True):
-                # Left: Original view
-                with dpg.child_window(label="Original", width=650, height=-1, 
-                                    border=True, menubar=False):
+                # Original view
+                with dpg.child_window(tag="original_panel", width=500, height=500, border=True,
+                                      no_scrollbar=True):
+                    dpg.add_text("Original", color=(160, 160, 160))
                     self.original_view = ImageView(
-                        "Original View", width=630, height=550,
-                        on_zoom_change=self._on_zoom_change,
-                        on_pan_change=self._on_pan_change,
+                        "Original View", width=480, height=460,
+                        on_zoom_change=lambda z: self._sync_from(self.original_view),
+                        on_pan_change=lambda x, y: self._sync_from(self.original_view),
                         on_pixel_hover=self._on_pixel_hover_original,
-                        on_file_drop=self._on_file_drop
-                    )
-                    self.original_view.create_ui(dpg.last_item())
-                
-                # Right: Processed view + controls
-                with dpg.child_window(label="Processed & Controls", width=-1, height=-1,
-                                    border=True, menubar=False):
-                    # Processed view
-                    with dpg.child_window(label="Processed View", width=-1, height=550,
-                                        border=True, menubar=False):
-                        self.processed_view = ImageView(
-                            "Processed View", width=630, height=530,
-                            on_zoom_change=self._on_zoom_change,
-                            on_pan_change=self._on_pan_change,
-                            on_pixel_hover=self._on_pixel_hover_processed,
-                            on_file_drop=self._on_file_drop
-                        )
-                        self.processed_view.create_ui(dpg.last_item())
-                    
-                    # Controls
-                    with dpg.child_window(label="Filter Controls", width=-1, height=-1,
-                                        border=True, menubar=False):
-                        self._create_filter_controls()
-            
-            # Status bar
-            with dpg.viewport_menu_bar():
-                pass  # Status bar at bottom
-            
-            # Status text at bottom
-            dpg.add_text("Ready", tag=self.status_bar_tag, parent=self.primary_window_tag)
-        
-        # Register model callback
+                        on_file_drop=self._on_file_drop)
+                    self.original_view.create_ui(dpg.last_container())
+
+                # Processed view
+                with dpg.child_window(tag="processed_panel", width=500, height=500, border=True,
+                                      no_scrollbar=True):
+                    dpg.add_text("Processed", color=(160, 160, 160))
+                    self.processed_view = ImageView(
+                        "Processed View", width=480, height=460,
+                        on_zoom_change=lambda z: self._sync_from(self.processed_view),
+                        on_pan_change=lambda x, y: self._sync_from(self.processed_view),
+                        on_pixel_hover=self._on_pixel_hover_processed,
+                        on_file_drop=self._on_file_drop)
+                    self.processed_view.create_ui(dpg.last_container())
+
+                # Filter sidebar (full height)
+                with dpg.child_window(tag="filter_sidebar", width=-1, height=500, border=True):
+                    self._create_filter_controls()
+
+            dpg.add_text("Ready - Open an image to start", tag=self.status_bar_tag)
+
+        for view in (self.original_view, self.processed_view):
+            view.on_pixel_click = lambda x, y, p, v=view: self._on_view_click(v, x, y, p)
+            view.on_right_click = self.stop_picking
+        dpg.set_viewport_resize_callback(lambda: self._layout())
+
         self.model.register_callback(self._on_model_change)
-        
-        # Setup viewport
+        self._register_shortcuts()
+
         dpg.setup_dearpygui()
         dpg.show_viewport()
         dpg.set_primary_window(self.primary_window_tag, True)
-    
+        self._layout()
+
+    def _layout(self) -> None:
+        """Size the two image views and the filter sidebar to the window."""
+        vw = max(800, dpg.get_viewport_client_width())
+        vh = max(500, dpg.get_viewport_client_height())
+        sidebar = SIDEBAR_WIDTH
+        top, bottom = 62, 30            # menu + toolbar, status line
+        h = vh - top - bottom
+        view_w = max(200, (vw - sidebar - 40) // 2)
+        for panel, view in (("original_panel", self.original_view),
+                            ("processed_panel", self.processed_view)):
+            dpg.configure_item(panel, width=view_w, height=h)
+            view.set_size(view_w - 18, h - 42)
+        dpg.configure_item("filter_sidebar", height=h)
+        self._update_views()
+
     def _setup_theme(self) -> None:
         """Setup dark professional theme."""
         with dpg.theme() as global_theme:
             with dpg.theme_component(dpg.mvAll):
-                dpg.add_theme_color(dpg.mvThemeCol_WindowBg, (30, 30, 35), category=dpg.mvThemeCat_Core)
-                dpg.add_theme_color(dpg.mvThemeCol_ChildBg, (35, 35, 40), category=dpg.mvThemeCat_Core)
-                dpg.add_theme_color(dpg.mvThemeCol_FrameBg, (45, 45, 50), category=dpg.mvThemeCat_Core)
-                dpg.add_theme_color(dpg.mvThemeCol_FrameBgHovered, (55, 55, 60), category=dpg.mvThemeCat_Core)
-                dpg.add_theme_color(dpg.mvThemeCol_FrameBgActive, (65, 65, 70), category=dpg.mvThemeCat_Core)
-                dpg.add_theme_color(dpg.mvThemeCol_Button, (60, 60, 70), category=dpg.mvThemeCat_Core)
-                dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (80, 80, 90), category=dpg.mvThemeCat_Core)
-                dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (100, 100, 110), category=dpg.mvThemeCat_Core)
-                dpg.add_theme_color(dpg.mvThemeCol_Header, (50, 50, 60), category=dpg.mvThemeCat_Core)
-                dpg.add_theme_color(dpg.mvThemeCol_HeaderHovered, (70, 70, 80), category=dpg.mvThemeCat_Core)
-                dpg.add_theme_color(dpg.mvThemeCol_HeaderActive, (90, 90, 100), category=dpg.mvThemeCat_Core)
-                dpg.add_theme_color(dpg.mvThemeCol_Text, (220, 220, 220), category=dpg.mvThemeCat_Core)
-                dpg.add_theme_style(dpg.mvStyleVar_FrameRounding, 4, category=dpg.mvThemeCat_Core)
-                dpg.add_theme_style(dpg.mvStyleVar_WindowRounding, 4, category=dpg.mvThemeCat_Core)
-                dpg.add_theme_style(dpg.mvStyleVar_ChildRounding, 4, category=dpg.mvThemeCat_Core)
-        
+                core = dpg.mvThemeCat_Core
+                for col, val in [
+                    (dpg.mvThemeCol_WindowBg, (30, 30, 35)),
+                    (dpg.mvThemeCol_ChildBg, (35, 35, 40)),
+                    (dpg.mvThemeCol_FrameBg, (45, 45, 50)),
+                    (dpg.mvThemeCol_FrameBgHovered, (55, 55, 60)),
+                    (dpg.mvThemeCol_FrameBgActive, (65, 65, 70)),
+                    (dpg.mvThemeCol_Button, (60, 60, 70)),
+                    (dpg.mvThemeCol_ButtonHovered, (80, 80, 90)),
+                    (dpg.mvThemeCol_ButtonActive, (100, 100, 110)),
+                    (dpg.mvThemeCol_Header, (50, 50, 60)),
+                    (dpg.mvThemeCol_HeaderHovered, (70, 70, 80)),
+                    (dpg.mvThemeCol_HeaderActive, (90, 90, 100)),
+                    (dpg.mvThemeCol_Text, (220, 220, 220)),
+                ]:
+                    dpg.add_theme_color(col, val, category=core)
+                dpg.add_theme_style(dpg.mvStyleVar_FrameRounding, 4, category=core)
+                dpg.add_theme_style(dpg.mvStyleVar_WindowRounding, 4, category=core)
+                dpg.add_theme_style(dpg.mvStyleVar_ChildRounding, 4, category=core)
         dpg.bind_theme(global_theme)
-    
+
     def _create_menu_bar(self) -> None:
         """Create application menu bar."""
         with dpg.menu_bar(parent=self.primary_window_tag):
-            # File menu
             with dpg.menu(label="File"):
-                dpg.add_menu_item(label="New Image\tCtrl+N", callback=self._new_image)
-                dpg.add_menu_item(label="Open Image\tCtrl+O", callback=self._open_image)
+                dpg.add_menu_item(label="New Image", shortcut="Ctrl+N", callback=self._new_image)
+                dpg.add_menu_item(label="Open Image...", shortcut="Ctrl+O", callback=self._open_image)
                 dpg.add_separator()
-                dpg.add_menu_item(label="Open Project\tCtrl+Shift+O", callback=self._open_project)
-                dpg.add_menu_item(label="Save Project\tCtrl+S", callback=self._save_project)
+                dpg.add_menu_item(label="Open Project...", shortcut="Ctrl+Shift+O", callback=self._open_project)
+                dpg.add_menu_item(label="Save Project", shortcut="Ctrl+S", callback=self._save_project)
                 dpg.add_menu_item(label="Save Project As...", callback=self._save_project_as)
                 dpg.add_separator()
-                dpg.add_menu_item(label="Export PNG\tCtrl+E", callback=self._export_png)
+                dpg.add_menu_item(label="Export PNG...", shortcut="Ctrl+E", callback=self._export_png)
                 dpg.add_menu_item(label="Export Separations...", callback=self._export_separations)
                 dpg.add_separator()
-                dpg.add_menu_item(label="Recent Files", callback=lambda: None)  # Submenu placeholder
-                dpg.add_separator()
                 dpg.add_menu_item(label="Exit", callback=self._exit_app)
-            
-            # Edit menu
+
             with dpg.menu(label="Edit"):
-                dpg.add_menu_item(label="Undo\tCtrl+Z", callback=self._undo)
-                dpg.add_menu_item(label="Redo\tCtrl+Y", callback=self._redo)
+                dpg.add_menu_item(label="Undo", shortcut="Ctrl+Z", callback=self._undo)
+                dpg.add_menu_item(label="Redo", shortcut="Ctrl+Y", callback=self._redo)
                 dpg.add_separator()
-                dpg.add_menu_item(label="Preferences", callback=self._show_preferences)
-            
-            # View menu
+                dpg.add_menu_item(label="Preferences...", callback=self._show_preferences)
+
             with dpg.menu(label="View"):
+                dpg.add_menu_item(label="Fit Both", callback=self._fit_both)
                 dpg.add_menu_item(label="Fit Original", callback=lambda: self.original_view.fit_to_window())
                 dpg.add_menu_item(label="Fit Processed", callback=lambda: self.processed_view.fit_to_window())
                 dpg.add_menu_item(label="1:1 Zoom", callback=self._zoom_1_to_1)
                 dpg.add_separator()
-                dpg.add_checkbox(label="Sync Views", default_value=True, 
-                               callback=lambda s, a: setattr(self, 'sync_views', a))
-                dpg.add_checkbox(label="Checkerboard", default_value=True,
-                               callback=self._toggle_checkerboard)
-            
-            # Filters menu
+                dpg.add_menu_item(label="Sync Views", check=True, default_value=True,
+                                  callback=lambda s, a: setattr(self, "sync_views", a))
+                dpg.add_menu_item(label="Checkerboard", check=True, default_value=True,
+                                  callback=self._toggle_checkerboard)
+
             with dpg.menu(label="Filters"):
-                dpg.add_menu_item(label="Add Color Transparency", 
-                                callback=lambda: self._add_filter(ColorTransparencyFilter))
-                dpg.add_menu_item(label="Add Halftone/Screening", 
-                                callback=lambda: self._add_filter(HalftoneFilter))
-                dpg.add_menu_item(label="Add White Ink Underbase", 
-                                callback=lambda: self._add_filter(WhiteInkFilter))
-                dpg.add_menu_item(label="Add Sharpening", 
-                                callback=lambda: self._add_filter(SharpeningFilter))
-                dpg.add_menu_item(label="Add Noise Reduction", 
-                                callback=lambda: self._add_filter(NoiseReductionFilter))
-                dpg.add_menu_item(label="Add Ink Limiting", 
-                                callback=lambda: self._add_filter(InkLimitingFilter))
-            
-            # Printer menu
+                for label, cls in ADDABLE_FILTERS:
+                    dpg.add_menu_item(label=f"Add {label}",
+                                      callback=lambda s, a, u: self._add_filter(u), user_data=cls)
+
             with dpg.menu(label="Printer"):
-                dpg.add_menu_item(label="VF13 Pro Panda Setup", callback=self._vf13_setup_wizard)
+                dpg.add_menu_item(label="VF13 Pro Panda Setup Wizard...", callback=self._vf13_setup_wizard)
                 dpg.add_menu_item(label="Load Printer Profile...", callback=self._load_printer_profile)
                 dpg.add_separator()
-                for profile_id, profile in get_builtin_profiles().items():
-                    dpg.add_menu_item(label=profile.name, callback=lambda s, a, p=profile: self._apply_printer_profile(p))
-            
-            # Help menu
+                for _pid, profile in get_builtin_profiles().items():
+                    dpg.add_menu_item(label=profile.name, user_data=profile,
+                                      callback=lambda s, a, u: self._apply_printer_profile(u))
+
             with dpg.menu(label="Help"):
-                dpg.add_menu_item(label="About", callback=self._show_about)
                 dpg.add_menu_item(label="Keyboard Shortcuts", callback=self._show_shortcuts)
-    
+                dpg.add_menu_item(label="About", callback=self._show_about)
+
     def _create_toolbar(self) -> None:
         """Create toolbar."""
         with dpg.group(horizontal=True, parent=self.primary_window_tag):
-            dpg.add_button(label="Open", callback=self._open_image, small=True)
-            dpg.add_button(label="Save", callback=self._save_project, small=True)
-            dpg.add_button(label="Export PNG", callback=self._export_png, small=True)
-            dpg.add_separator()
-            dpg.add_button(label="Undo", callback=self._undo, small=True)
-            dpg.add_button(label="Redo", callback=self._redo, small=True)
-            dpg.add_separator()
-            dpg.add_button(label="Fit", callback=lambda: [self.original_view.fit_to_window(), self.processed_view.fit_to_window()], small=True)
-            dpg.add_button(label="1:1", callback=self._zoom_1_to_1, small=True)
-            dpg.add_separator()
+            dpg.add_button(label="Open", callback=self._open_image)
+            dpg.add_button(label="Save", callback=self._save_project)
+            dpg.add_button(label="Export PNG", callback=self._export_png)
+            dpg.add_spacer(width=12)
+            dpg.add_button(label="Undo", callback=self._undo)
+            dpg.add_button(label="Redo", callback=self._redo)
+            dpg.add_spacer(width=12)
+            dpg.add_button(label="Fit", callback=self._fit_both)
+            dpg.add_button(label="1:1", callback=self._zoom_1_to_1)
+            dpg.add_spacer(width=12)
             dpg.add_text("Zoom:")
-            dpg.add_combo(items=["25%", "50%", "75%", "100%", "150%", "200%", "Fit"], 
-                         default_value="Fit", width=80,
-                         callback=lambda s, a: self._set_zoom_preset(a))
-    
+            dpg.add_combo(items=["25%", "50%", "75%", "100%", "150%", "200%", "Fit"],
+                          default_value="Fit", width=80, tag="zoom_combo",
+                          callback=lambda s, a: self._set_zoom_preset(a))
+
     def _create_filter_controls(self) -> None:
-        """Create filter control panel area."""
-        # Add filter button
+        """Create filter sidebar."""
         with dpg.group(horizontal=True):
-            dpg.add_button(label="+ Add Filter", callback=self._show_add_filter_menu)
-            dpg.add_text("Filters:", color=(180, 180, 180))
-        
+            dpg.add_text("Filters", color=(110, 190, 255))
+            dpg.add_button(label="+ Add Filter", tag="add_filter_button",
+                           callback=self._show_add_filter_menu)
+            dpg.add_button(label="Collapse all", small=True,
+                           callback=lambda: self._set_all_panels_open(False))
+            dpg.add_button(label="Expand all", small=True,
+                           callback=lambda: self._set_all_panels_open(True))
+        dpg.add_text("Filters run top to bottom. Hover any control for help.",
+                     color=(150, 150, 150))
         dpg.add_separator()
-        
-        # Filter list container
-        with dpg.child_window(tag=self.filter_list_tag, height=-1, border=False):
-            pass  # Panels added dynamically
-        
+        dpg.add_child_window(tag=self.filter_list_tag, height=-1, border=False)
         self._refresh_filter_panels()
-    
+
+    def _set_all_panels_open(self, open_: bool) -> None:
+        for i in range(len(self.filter_panels)):
+            tag = f"filter_{i}_header"
+            if dpg.does_item_exist(tag):
+                dpg.set_value(tag, open_)
+
     def _refresh_filter_panels(self) -> None:
-        """Rebuild filter panels from model."""
-        # Clear existing
-        if dpg.does_item_exist(self.filter_list_tag):
-            dpg.delete_item(self.filter_list_tag, children_only=True)
-        
+        """Rebuild filter panels from model (keeps each panel's open/closed state)."""
+        if not dpg.does_item_exist(self.filter_list_tag):
+            return
+        open_state = {}
+        for i, panel in enumerate(self.filter_panels):
+            tag = f"filter_{i}_header"
+            if dpg.does_item_exist(tag):
+                open_state[id(panel.filter)] = dpg.get_value(tag)
+        dpg.delete_item(self.filter_list_tag, children_only=True)
         self.filter_panels.clear()
-        
-        for i, filter_obj in enumerate(self.model.filter_chain.get_all_filters()):
-            panel = create_filter_panel(
-                filter_obj, i,
-                on_param_change=self._on_filter_param_change,
-                on_enable_change=self._on_filter_enable_change,
-                on_remove=self._on_filter_remove
-            )
+
+        filters = self.model.filter_chain.get_all_filters()
+        if not filters:
+            dpg.add_text("No filters yet. Click '+ Add Filter' to add one.",
+                         parent=self.filter_list_tag, color=(150, 150, 150), wrap=420)
+            if not self.model.has_image:
+                dpg.add_text("Tip: open an image first (Ctrl+O).",
+                             parent=self.filter_list_tag, color=(150, 150, 150))
+        for i, filter_obj in enumerate(filters):
+            panel = create_filter_panel(filter_obj, i, self)
             panel.create_ui(self.filter_list_tag)
+            if id(filter_obj) in open_state:
+                dpg.set_value(f"filter_{i}_header", open_state[id(filter_obj)])
             self.filter_panels.append(panel)
-    
-    # Event handlers
+
+    # ------------------------------------------------------------------ dialogs
+    def _show_file_dialog(self, tag: str, callback: Callable[[str], None],
+                          extensions: Sequence[str] = (), directory: bool = False,
+                          default_filename: str = "", label: str = "Select File") -> None:
+        """Create and show a modal file dialog. callback receives the chosen path."""
+        if dpg.does_item_exist(tag):
+            dpg.delete_item(tag)
+
+        def _cb(sender, app_data):
+            path = (app_data or {}).get("file_path_name", "")
+            if path:
+                try:
+                    callback(path)
+                except Exception as e:
+                    traceback.print_exc()
+                    self._update_status(f"Error: {e}")
+
+        start_dir = os.path.dirname(self.current_file) if self.current_file else os.path.expanduser("~")
+        kwargs = dict(label=label, directory_selector=directory, show=True, modal=True,
+                      width=820, height=500, default_path=start_dir, callback=_cb, tag=tag)
+        if default_filename:
+            kwargs["default_filename"] = default_filename
+        with dpg.file_dialog(**kwargs):
+            if not directory:
+                for ext in extensions:
+                    dpg.add_file_extension(ext, color=(150, 255, 150, 255))
+                dpg.add_file_extension(".*")
+
+    def _show_info_window(self, tag: str, title: str, lines: List[str],
+                          width: int = 460, height: int = 0) -> None:
+        """Show a simple modal message window with a Close button."""
+        if dpg.does_item_exist(tag):
+            dpg.delete_item(tag)
+        vw = dpg.get_viewport_client_width()
+        vh = dpg.get_viewport_client_height()
+        h = height or (90 + 22 * len(lines))
+        with dpg.window(label=title, tag=tag, modal=True, no_collapse=True,
+                        width=width, height=h,
+                        pos=(max(0, (vw - width) // 2), max(0, (vh - h) // 3)),
+                        on_close=lambda: dpg.delete_item(tag)):
+            for line in lines:
+                dpg.add_text(line, wrap=width - 30)
+            dpg.add_spacer(height=6)
+            dpg.add_button(label="Close", width=80, callback=lambda: dpg.delete_item(tag))
+
+    # ------------------------------------------------------------------ model events
     def _on_model_change(self, event: str) -> None:
-        """Handle model changes."""
-        if event in ("processed_changed", "preview_changed", "filter_changed", "filter_param_changed"):
-            self._update_views()
+        """Model changed: schedule work for the main loop (avoids work on callback threads)."""
+        if event in ("processed_changed", "preview_changed"):
+            return  # produced by our own reprocess in tick()
+        if event in ("filter_added", "filter_removed", "filter_moved", "cleared"):
+            self._needs_panel_rebuild = True
+        self._needs_refresh = True
+        self._last_change = time.monotonic()
+
+    def _mark_dirty(self, rebuild_panels: bool = False) -> None:
+        self.model._dirty = True
+        self.model._preview_dirty = True
+        self._needs_refresh = True
+        self._needs_panel_rebuild = self._needs_panel_rebuild or rebuild_panels
+        self._last_change = time.monotonic()
+
+    def tick(self) -> None:
+        """Per-frame work: rebuild panels and reprocess the image when needed."""
+        if self._needs_panel_rebuild:
+            self._needs_panel_rebuild = False
+            self._refresh_filter_panels()
+
+        if not self._needs_refresh or time.monotonic() - self._last_change < REPROCESS_DEBOUNCE:
+            return
+        self._needs_refresh = False
+
+        if self._snapshot_pending:
+            # One undo step per burst of edits (e.g. a whole slider drag)
+            self._snapshot_pending = False
+            self.model.filter_chain._save_state()
+
+        if not self.model.has_image:
+            self.original_view.clear_image()
+            self.processed_view.clear_image()
             self._update_status()
-        elif event == "filter_added":
-            self._refresh_filter_panels()
-        elif event == "filter_removed":
-            self._refresh_filter_panels()
-    
+            return
+
+        try:
+            self._update_status("Processing...")
+            self.model.force_reprocess()
+        except Exception as e:
+            traceback.print_exc()
+            self._update_status(f"Filter error: {e}")
+            return
+        self._update_views()
+        self._update_status()
+
     def _update_views(self) -> None:
-        """Update both image views."""
-        # Update original view
         if self.model.preview_original is not None:
             self.original_view.set_image(self.model.preview_original)
-        
-        # Update processed view
         if self.model.preview_processed is not None:
             self.processed_view.set_image(self.model.preview_processed)
-        
-        # Render
         self.original_view.render()
         self.processed_view.render()
-    
-    def _on_zoom_change(self, zoom: float) -> None:
-        """Sync zoom between views."""
-        if self.sync_views and self.original_view and self.processed_view:
-            # Determine which view triggered the change
-            # For simplicity, sync both ways
-            pass
-    
-    def _on_pan_change(self, pan_x: float, pan_y: float) -> None:
-        """Sync pan between views."""
-        if self.sync_views and self.original_view and self.processed_view:
-            pass
-    
+
+    # ------------------------------------------------------------------ view sync / hover
+    def _sync_from(self, source: ImageView) -> None:
+        if not self.sync_views or self._syncing or not (self.original_view and self.processed_view):
+            return
+        target = self.processed_view if source is self.original_view else self.original_view
+        if target.state.image_width == 0:
+            return
+        self._syncing = True
+        try:
+            target.sync_from(source)
+        finally:
+            self._syncing = False
+
     def _on_pixel_hover_original(self, x: int, y: int, pixel: tuple) -> None:
-        """Handle pixel hover on original."""
         r, g, b, a = pixel
-        dpg.set_value(self.status_bar_tag, 
-                     f"Original: ({x}, {y})  RGB=({r:.3f}, {g:.3f}, {b:.3f})  A={a:.3f}")
-        
-        # If eyedropper active, add color
-        if self.eyedropper_active and self.eyedropper_target_filter >= 0:
-            filter_obj = self.model.filter_chain.get_filter(self.eyedropper_target_filter)
-            if isinstance(filter_obj, ColorTransparencyFilter):
-                filter_obj.add_target((r, g, b), 0.1, 0.0)
-                self._refresh_filter_panels()
-                self.eyedropper_active = False
-                self.original_view.set_eyedropper_mode(False)
-                self.processed_view.set_eyedropper_mode(False)
-    
+        prefix = "EYEDROPPER - click to pick | " if self.eyedropper_active else ""
+        dpg.set_value(self.status_bar_tag,
+                      f"{prefix}Original: ({x}, {y})  RGB=({r:.3f}, {g:.3f}, {b:.3f})  A={a:.3f}")
+
     def _on_pixel_hover_processed(self, x: int, y: int, pixel: tuple) -> None:
-        """Handle pixel hover on processed."""
         r, g, b, a = pixel
-        dpg.set_value(self.status_bar_tag, 
-                     f"Processed: ({x}, {y})  RGB=({r:.3f}, {g:.3f}, {b:.3f})  A={a:.3f}")
-    
-    def _on_filter_param_change(self, index: int, param: str, value: Any) -> None:
-        self.model.update_filter_param(index, param, value)
-    
-    def _on_filter_enable_change(self, index: int, enabled: bool) -> None:
+        dpg.set_value(self.status_bar_tag,
+                      f"Processed: ({x}, {y})  RGB=({r:.3f}, {g:.3f}, {b:.3f})  A={a:.3f}")
+
+    # ------------------------------------------------------------------ color picking
+    def is_picking(self, index: int) -> bool:
+        return self.eyedropper_active and self.eyedropper_target_filter == index
+
+    def toggle_picking(self, index: int) -> None:
+        if self.is_picking(index):
+            self.stop_picking()
+            return
+        if not self.model.has_image:
+            self._update_status("Open an image first, then pick colors.")
+            return
+        self.eyedropper_active = True
+        self.eyedropper_target_filter = index
+        self._refresh_panel(index)
+        self._update_status("Picking: click a color in either view (right-click or Esc to stop)")
+
+    def stop_picking(self) -> None:
+        if not self.eyedropper_active:
+            return
+        idx = self.eyedropper_target_filter
+        self.eyedropper_active = False
+        self.eyedropper_target_filter = -1
+        self._refresh_panel(idx)
+        self._update_status("Stopped picking")
+
+    def _refresh_panel(self, index: int) -> None:
+        if 0 <= index < len(self.filter_panels):
+            self.filter_panels[index]._rebuild()
+
+    def _on_view_click(self, view: ImageView, x: int, y: int, pixel: tuple) -> None:
+        """Click on an image view: in pick mode, remove the clicked color."""
+        if not self.eyedropper_active:
+            return
+        idx = self.eyedropper_target_filter
+        panel = self.filter_panels[idx] if 0 <= idx < len(self.filter_panels) else None
+        if not isinstance(panel, ColorTransparencyPanel):
+            self.stop_picking()
+            return
+        original = self.model.original
+        if original is None or view.state.image_width == 0:
+            return
+        # Map preview coords to the full-resolution original and sample a small area there
+        fx = (x + 0.5) / view.state.image_width
+        fy = (y + 0.5) / view.state.image_height
+        oh, ow = original.shape[:2]
+        ox = int(np.clip(fx * ow, 0, ow - 1))
+        oy = int(np.clip(fy * oh, 0, oh - 1))
+        color = sample_color(original, ox, oy, radius=max(1, ow // 1000))
+        panel.add_color(color, seed=(fx, fy))
+        r, g, b = color
+        self._update_status(f"Removing color #{int(r*255):02X}{int(g*255):02X}{int(b*255):02X} "
+                            f"- click more colors, right-click/Esc to stop")
+
+    def auto_background(self, index: int) -> None:
+        panel = self.filter_panels[index] if 0 <= index < len(self.filter_panels) else None
+        if not isinstance(panel, ColorTransparencyPanel) or self.model.original is None:
+            self._update_status("Open an image first.")
+            return
+        color = detect_background_color(self.model.original)
+        panel.filter.set_param("contiguous", True)
+        panel.filter.add_target(color, 0.12, 0.06)
+        panel.refresh()
+        self._on_filter_param_change(index, FILTER_MODIFIED, None)
+        r, g, b = color
+        self._update_status(f"Auto background: removing #{int(r*255):02X}{int(g*255):02X}{int(b*255):02X} "
+                            f"connected to the image border")
+
+    # ------------------------------------------------------------------ panel host interface
+    def filter_count(self) -> int:
+        return len(self.model.filter_chain.get_all_filters())
+
+    def on_param_change(self, index: int, param: Optional[str], value: Any) -> None:
+        self._on_filter_param_change(index, param, value)
+
+    def on_enable_change(self, index: int, enabled: bool) -> None:
         self.model.set_filter_enabled(index, enabled)
-    
-    def _on_filter_remove(self, index: int) -> None:
+        self._snapshot_pending = True
+        self._needs_panel_rebuild = True  # header shows "(off)"
+
+    def on_remove(self, index: int) -> None:
+        if self.eyedropper_active:
+            self.stop_picking()
         self.model.remove_filter(index)
-    
+        self._update_status("Filter removed (Ctrl+Z to undo)")
+
+    def on_move(self, index: int, delta: int) -> None:
+        target = index + delta
+        if 0 <= target < self.filter_count():
+            if self.eyedropper_active:
+                self.stop_picking()
+            self.model.move_filter(index, target)
+            self._update_status("Filter moved")
+
+    # ------------------------------------------------------------------ filters
+    def _on_filter_param_change(self, index: int, param: Optional[str], value: Any) -> None:
+        if param is FILTER_MODIFIED:
+            self._mark_dirty()
+        else:
+            self.model.update_filter_param(index, param, value)
+        self._snapshot_pending = True
+
     def _add_filter(self, filter_class) -> None:
-        """Add a new filter of given class."""
-        filter_obj = filter_class()
-        self.model.add_filter(filter_obj)
-    
+        if dpg.does_item_exist("add_filter_popup"):
+            dpg.delete_item("add_filter_popup")
+        self.stop_picking()
+        self.model.add_filter(filter_class())
+        self._update_status(f"Added filter: {filter_class.DISPLAY_NAME}")
+
     def _show_add_filter_menu(self) -> None:
-        """Show popup menu for adding filters."""
-        # Could implement a popup menu here
-        pass
-    
-    def _refresh_filter_panels(self) -> None:
-        """Rebuild filter panels."""
-        if dpg.does_item_exist(self.filter_list_tag):
-            dpg.delete_item(self.filter_list_tag, children_only=True)
-        
-        self.filter_panels.clear()
-        
-        for i, filter_obj in enumerate(self.model.filter_chain.get_all_filters()):
-            panel = create_filter_panel(
-                filter_obj, i,
-                on_param_change=self._on_filter_param_change,
-                on_enable_change=self._on_filter_enable_change,
-                on_remove=self._on_filter_remove
-            )
-            panel.create_ui(self.filter_list_tag)
-            self.filter_panels.append(panel)
-    
-    # Menu callbacks
+        """Show popup menu for adding filters, next to the button."""
+        tag = "add_filter_popup"
+        if dpg.does_item_exist(tag):
+            dpg.delete_item(tag)
+        x, y = dpg.get_item_rect_min("add_filter_button")
+        with dpg.window(tag=tag, popup=True, no_title_bar=True, autosize=True,
+                        pos=(x, y + 24)):
+            dpg.add_text("Add filter:", color=(160, 160, 160))
+            for label, cls in ADDABLE_FILTERS:
+                dpg.add_selectable(label=label, user_data=cls,
+                                   callback=lambda s, a, u: self._add_filter(u))
+
+    # ------------------------------------------------------------------ file actions
     def _new_image(self) -> None:
         self.model.clear()
         self.current_file = None
         self.project = None
-    
-    def _on_file_drop(self, path: str) -> None:
-        """Handle file dropped onto image view."""
+        self.project_path = None
+        self._mark_dirty(rebuild_panels=True)
+        self._update_status("New image - open an image to start")
+
+    def _load_image(self, path: str) -> None:
         if self.model.load_from_file(path):
             self.current_file = path
             self._update_status(f"Loaded: {Path(path).name}")
-    
-    def _create_image_file_dialog(self, tag: str, callback) -> None:
-        """Create a file dialog for images with proper extensions."""
-        dpg.file_dialog(directory_selector=False, show=False,
-                       width=800, height=500,
-                       default_path=os.path.expanduser("~"),
-                       callback=callback, tag=tag)
-        # Add image file extensions after dialog is created (next frame)
-        def add_exts():
-            dpg.add_file_extension(".png", parent=tag, color=(255, 255, 255, 255), custom_text="PNG Image")
-            dpg.add_file_extension(".jpg", parent=tag, color=(255, 255, 255, 255), custom_text="JPEG Image")
-            dpg.add_file_extension(".jpeg", parent=tag, color=(255, 255, 255, 255), custom_text="JPEG Image")
-            dpg.add_file_extension(".tif", parent=tag, color=(255, 255, 255, 255), custom_text="TIFF Image")
-            dpg.add_file_extension(".tiff", parent=tag, color=(255, 255, 255, 255), custom_text="TIFF Image")
-            dpg.add_file_extension(".bmp", parent=tag, color=(255, 255, 255, 255), custom_text="BMP Image")
-            dpg.add_file_extension(".webp", parent=tag, color=(255, 255, 255, 255), custom_text="WebP Image")
-            dpg.configure_item(tag, show=True)
-        dpg.set_frame_callback(1, add_exts)
+        else:
+            self._update_status(f"Could not open image: {Path(path).name}")
 
-    def _create_project_file_dialog(self, tag: str, callback, save: bool = False) -> None:
-        """Create a file dialog for projects (.irip)."""
-        dpg.file_dialog(directory_selector=False, show=False,
-                       width=800, height=500,
-                       default_path=os.path.expanduser("~"),
-                       callback=callback, tag=tag)
-        if save:
-            dpg.set_value(tag, "project.irip")  # default filename
-        # Add extension after dialog is created (next frame)
-        def add_exts():
-            dpg.add_file_extension(".irip", parent=tag, color=(255, 200, 100, 255), custom_text="ImpresionRip Project")
-            dpg.configure_item(tag, show=True)
-        dpg.set_frame_callback(1, add_exts)
+    def _on_file_drop(self, path: str) -> None:
+        self._load_image(path)
 
     def _open_image(self) -> None:
-        self._create_image_file_dialog("file_dialog_open", self._file_dialog_callback)
-    
-    def _file_dialog_callback(self, sender, app_data) -> None:
-        if "file_path_name" in app_data:
-            path = app_data["file_path_name"]
-            if self.model.load_from_file(path):
-                self.current_file = path
-                self._update_status(f"Loaded: {Path(path).name}")
-    
+        self._show_file_dialog("file_dialog_open", self._load_image,
+                               extensions=["Images{" + ",".join(IMAGE_EXTENSIONS) + "}"] + IMAGE_EXTENSIONS,
+                               label="Open Image")
+
     def _open_project(self) -> None:
-        self._create_project_file_dialog("file_dialog_project_open", self._project_dialog_callback)
-    
-    def _project_dialog_callback(self, sender, app_data) -> None:
-        if "file_path_name" in app_data:
-            path = app_data["file_path_name"]
+        def load(path: str) -> None:
             project = Project.load(path)
             if project and project.apply_to_model(self.model):
                 self.project = project
-                self.current_file = path
+                self.project_path = path
+                self._mark_dirty(rebuild_panels=True)
                 self._update_status(f"Loaded project: {Path(path).name}")
-    
+            else:
+                self._update_status(f"Could not open project: {Path(path).name}")
+        self._show_file_dialog("file_dialog_project_open", load, extensions=[".irip"],
+                               label="Open Project")
+
     def _save_project(self) -> None:
-        if self.project and self.current_file:
-            self.project = Project.from_model(self.model, Path(self.current_file).name)
-            self.project.save(self.current_file)
-            self._update_status("Project saved")
+        if self.project_path:
+            self._write_project(self.project_path)
         else:
             self._save_project_as()
-    
+
+    def _write_project(self, path: str) -> None:
+        if not self.model.has_image:
+            self._update_status("Nothing to save - open an image first")
+            return
+        name = Path(self.current_file).name if self.current_file else Path(path).stem
+        self.project = Project.from_model(self.model, name)
+        if self.project.save(path):
+            self.project_path = path
+            self._update_status(f"Project saved: {Path(path).name}")
+        else:
+            self._update_status("Error saving project")
+
     def _save_project_as(self) -> None:
-        self._create_project_file_dialog("file_dialog_project_save", self._save_project_dialog_callback, save=True)
-    
-    def _save_project_dialog_callback(self, sender, app_data) -> None:
-        if "file_path_name" in app_data:
-            path = app_data["file_path_name"]
-            self.project = Project.from_model(self.model, Path(path).name)
-            if self.project.save(path):
-                self.current_file = path
-                self._update_status(f"Project saved: {Path(path).name}")
-    
+        if not self.model.has_image:
+            self._update_status("Nothing to save - open an image first")
+            return
+        default = Path(self.current_file).stem if self.current_file else "project"
+        self._show_file_dialog("file_dialog_project_save",
+                               lambda p: self._write_project(_ensure_extension(p, ".irip")),
+                               extensions=[".irip"], default_filename=default,
+                               label="Save Project As")
+
     def _export_png(self) -> None:
-        self._create_image_file_dialog("file_dialog_export_png", self._export_png_callback)
-        # Set default filename for export
-        dpg.set_value("file_dialog_export_png", "output.png")
-    
-    def _export_png_callback(self, sender, app_data) -> None:
-        if "file_path_name" in app_data:
-            path = app_data["file_path_name"]
+        if not self.model.has_image:
+            self._update_status("Nothing to export - open an image first")
+            return
+
+        def do_export(path: str) -> None:
+            path = _ensure_extension(path, ".png")
             processed = self.model.get_processed_for_export()
             if processed is not None and export_png(processed, path):
-                self._update_status(f"Exported: {Path(path).name}")
-    
+                self._update_status(f"Exported: {path}")
+            else:
+                self._update_status("Export failed")
+        default = (Path(self.current_file).stem + "_processed") if self.current_file else "output"
+        self._show_file_dialog("file_dialog_export_png", do_export, extensions=[".png"],
+                               default_filename=default, label="Export PNG")
+
     def _export_separations(self) -> None:
-        with dpg.file_dialog(directory_selector=True, show=True,
-                           width=800, height=500,
-                           default_path=os.path.expanduser("~"),
-                           callback=self._export_separations_callback,
-                           tag="file_dialog_export_sep"):
-            pass
-    
-    def _export_separations_callback(self, sender, app_data) -> None:
-        if "file_path_name" in app_data:
-            path = app_data["file_path_name"]
+        if not self.model.has_image:
+            self._update_status("Nothing to export - open an image first")
+            return
+
+        def do_export(path: str) -> None:
             processed = self.model.get_processed_for_export()
-            if processed is not None:
-                channels = ["C", "M", "Y", "K", "W1", "W2", "V"]
-                if export_separations(processed, path, channels):
-                    self._update_status(f"Separations exported to: {path}")
-    
+            channels = ["C", "M", "Y", "K", "W1", "W2", "V"]
+            if processed is not None and export_separations(processed, path, channels):
+                self._update_status(f"Separations exported to: {path}")
+            else:
+                self._update_status("Separation export failed")
+        self._show_file_dialog("file_dialog_export_sep", do_export, directory=True,
+                               label="Choose folder for separations")
+
     def _exit_app(self) -> None:
         dpg.stop_dearpygui()
-    
+
+    # ------------------------------------------------------------------ edit
     def _undo(self) -> None:
+        self.stop_picking()
+        self._snapshot_pending = False
         if self.model.filter_chain.undo():
-            self._refresh_filter_panels()
+            self._mark_dirty(rebuild_panels=True)
             self._update_status("Undo")
-    
+        else:
+            self._update_status("Nothing to undo")
+
     def _redo(self) -> None:
+        self.stop_picking()
+        self._snapshot_pending = False
         if self.model.filter_chain.redo():
-            self._refresh_filter_panels()
+            self._mark_dirty(rebuild_panels=True)
             self._update_status("Redo")
-    
+        else:
+            self._update_status("Nothing to redo")
+
+    # ------------------------------------------------------------------ view
+    def _fit_both(self) -> None:
+        self.original_view.fit_to_window()
+        self.processed_view.fit_to_window()
+        if dpg.does_item_exist("zoom_combo"):
+            dpg.set_value("zoom_combo", "Fit")
+
     def _zoom_1_to_1(self) -> None:
-        if self.original_view:
-            self.original_view.set_zoom(1.0)
-        if self.processed_view:
-            self.processed_view.set_zoom(1.0)
-    
+        self._set_zoom_preset("100%")
+        if dpg.does_item_exist("zoom_combo"):
+            dpg.set_value("zoom_combo", "100%")
+
     def _set_zoom_preset(self, preset: str) -> None:
-        zoom_map = {"25%": 0.25, "50%": 0.5, "75%": 0.75, "100%": 1.0, 
-                    "150%": 1.5, "200%": 2.0}
+        zoom_map = {"25%": 0.25, "50%": 0.5, "75%": 0.75, "100%": 1.0, "150%": 1.5, "200%": 2.0}
         if preset in zoom_map:
-            zoom = zoom_map[preset]
-            if self.original_view:
-                self.original_view.set_zoom(zoom)
-            if self.processed_view:
-                self.processed_view.set_zoom(zoom)
+            for view in (self.original_view, self.processed_view):
+                view.set_zoom(zoom_map[preset])
         elif preset == "Fit":
-            if self.original_view:
-                self.original_view.fit_to_window()
-            if self.processed_view:
-                self.processed_view.fit_to_window()
-    
+            self.original_view.fit_to_window()
+            self.processed_view.fit_to_window()
+        self._update_status()
+
     def _toggle_checkerboard(self, sender, app_data) -> None:
-        # Toggle checkerboard background
-        pass
-    
+        self.original_view.set_checkerboard(app_data)
+        self.processed_view.set_checkerboard(app_data)
+
+    # ------------------------------------------------------------------ windows
     def _show_preferences(self) -> None:
-        pass
-    
+        tag = "preferences_window"
+        if dpg.does_item_exist(tag):
+            dpg.delete_item(tag)
+        vw = dpg.get_viewport_client_width()
+        with dpg.window(label="Preferences", tag=tag, modal=True, no_collapse=True,
+                        width=420, height=200, pos=(max(0, (vw - 420) // 2), 150),
+                        on_close=lambda: dpg.delete_item(tag)):
+            dpg.add_text("Preview")
+            dpg.add_combo(label="Preview max size (px)", items=["512", "1024", "2048", "4096"],
+                          default_value=str(getattr(self.model, "_preview_max_dim", 1024)),
+                          width=120, callback=self._on_preview_size)
+            dpg.add_checkbox(label="Sync zoom/pan between views", default_value=self.sync_views,
+                             callback=lambda s, a: setattr(self, "sync_views", a))
+            dpg.add_spacer(height=10)
+            dpg.add_button(label="Close", width=80, callback=lambda: dpg.delete_item(tag))
+
+    def _on_preview_size(self, sender, app_data) -> None:
+        self.model.set_preview_max_dim(int(app_data))
+        self._mark_dirty()
+
     def _vf13_setup_wizard(self) -> None:
-        # Launch workflow wizard
-        pass
-    
+        self.wizard = WorkflowWizard(self.model, on_complete=self._apply_printer_profile)
+        self.wizard.show()
+
     def _load_printer_profile(self) -> None:
-        pass
-    
+        def load(path: str) -> None:
+            profile = PrinterProfile.load(path)
+            if profile:
+                self._apply_printer_profile(profile)
+            else:
+                self._update_status(f"Could not read printer profile: {Path(path).name}")
+        self._show_file_dialog("file_dialog_printer_profile", load, extensions=[".json"],
+                               label="Load Printer Profile")
+
     def _apply_printer_profile(self, profile) -> None:
-        self._update_status(f"Applied printer profile: {profile.name}")
-    
+        self.printer_profile = profile
+        dpg.set_viewport_title(f"ImpresionRip - {profile.name}")
+        self._update_status(f"Printer profile: {profile.name}")
+
     def _show_about(self) -> None:
-        pass
-    
+        self._show_info_window("about_window", "About ImpresionRip", [
+            "ImpresionRip 0.1.0",
+            "Fabric printing image processor for DTF / UV-DTF.",
+            "Built for the Procolored VF13 Pro Panda and compatible printers.",
+            "",
+            "MIT License",
+        ])
+
     def _show_shortcuts(self) -> None:
-        pass
-    
+        self._show_info_window("shortcuts_window", "Keyboard Shortcuts", [
+            "Ctrl+N            New image",
+            "Ctrl+O            Open image",
+            "Ctrl+Shift+O      Open project",
+            "Ctrl+S            Save project",
+            "Ctrl+E            Export PNG",
+            "Ctrl+Z / Ctrl+Y   Undo / Redo",
+            "Mouse wheel       Zoom",
+            "Middle drag       Pan",
+            "Space + drag      Pan",
+        ], width=360)
+
+    # ------------------------------------------------------------------ shortcuts
+    def _register_shortcuts(self) -> None:
+        def ctrl_down() -> bool:
+            keys = [getattr(dpg, n) for n in ("mvKey_LControl", "mvKey_RControl", "mvKey_Control",
+                                               "mvKey_ModCtrl") if hasattr(dpg, n)]
+            return any(dpg.is_key_down(k) for k in keys)
+
+        def shift_down() -> bool:
+            keys = [getattr(dpg, n) for n in ("mvKey_LShift", "mvKey_RShift", "mvKey_Shift",
+                                               "mvKey_ModShift") if hasattr(dpg, n)]
+            return any(dpg.is_key_down(k) for k in keys)
+
+        def on_key(sender, key):
+            if key == dpg.mvKey_Escape:
+                self.stop_picking()
+                return
+            if not ctrl_down():
+                return
+            if key == dpg.mvKey_O:
+                self._open_project() if shift_down() else self._open_image()
+            elif key == dpg.mvKey_N:
+                self._new_image()
+            elif key == dpg.mvKey_S:
+                self._save_project()
+            elif key == dpg.mvKey_E:
+                self._export_png()
+            elif key == dpg.mvKey_Z:
+                self._undo()
+            elif key == dpg.mvKey_Y:
+                self._redo()
+
+        with dpg.handler_registry():
+            dpg.add_key_press_handler(callback=on_key)
+
+    # ------------------------------------------------------------------ status
     def _update_status(self, message: str = "") -> None:
+        if not dpg.does_item_exist(self.status_bar_tag):
+            return
         if message:
             dpg.set_value(self.status_bar_tag, message)
+            return
+        info = self.model.get_info()
+        if info["has_image"]:
+            profile = f"  Printer: {self.printer_profile.name}" if self.printer_profile else ""
+            dpg.set_value(self.status_bar_tag,
+                          f"{info['original']['width']}x{info['original']['height']}  "
+                          f"Filters: {info['filter_count']}  "
+                          f"Zoom: {self.original_view.state.zoom:.0%}{profile}")
         else:
-            info = self.model.get_info()
-            if info["has_image"]:
-                dpg.set_value(self.status_bar_tag, 
-                             f"{info['original']['width']}x{info['original']['height']}  "
-                             f"Filters: {info['filter_count']}  "
-                             f"Zoom: {self.original_view.state.zoom:.0%}")
-            else:
-                dpg.set_value(self.status_bar_tag, "Ready - Open an image to start")
+            dpg.set_value(self.status_bar_tag, "Ready - Open an image to start")
 
 
 def main():
     """Main entry point."""
     dpg.create_context()
-    
     app = MainWindow()
     app.create_ui()
-    
-    # Main loop
+
     while dpg.is_dearpygui_running():
-        # Update textures
-        if app.original_view:
-            app.original_view.update_texture()
-        if app.processed_view:
-            app.processed_view.update_texture()
-        
-        # Render views
-        if app.original_view:
-            app.original_view.render()
-        if app.processed_view:
-            app.processed_view.render()
-        
+        app.tick()
+        app.original_view.render()
+        app.processed_view.render()
         dpg.render_dearpygui_frame()
-    
+
     dpg.destroy_context()
 
 

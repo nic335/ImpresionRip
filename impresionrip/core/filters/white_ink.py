@@ -238,8 +238,12 @@ class WhiteInkFilter(Filter):
             return image
         
         image = normalize_image(image)
+        if image.shape[2] > 4:
+            # Input already carries white channels (e.g. from an earlier White Ink
+            # filter): recompute from the RGBA part only.
+            image = image[:, :, :4]
         h, w, c = image.shape
-        
+
         # Get alpha channel (or create from RGB luminance)
         if c == 4:
             alpha = image[:, :, 3].copy()

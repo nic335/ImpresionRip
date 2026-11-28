@@ -16,6 +16,9 @@ def export_png(image: ImageArray, path: str,
                bit_depth: int = 16) -> bool:
     """Export image as PNG with transparency."""
     try:
+        if image.ndim == 3 and image.shape[2] > 4:
+            # PNG holds RGBA only; extra ink channels (W1/W2...) go to separations
+            image = image[:, :, :4]
         img = array_to_pil(image)
         if bit_depth == 16:
             # Convert to 16-bit

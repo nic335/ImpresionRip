@@ -80,11 +80,12 @@ class ExportDialog:
 
 class WorkflowWizard:
     """Step-by-step workflow wizard for printer setup."""
-    
+
     def __init__(self, model, on_complete: Optional[Callable] = None):
         self.model = model
         self.on_complete = on_complete
         self.current_step = 0
+        self.profiles = get_builtin_profiles()
         self.selected_profile = VF13_PRO_PANDA
         self.selected_resolution = VF13_PRO_PANDA.resolutions[0]
         self.icc_profile_path = ""
@@ -96,229 +97,202 @@ class WorkflowWizard:
             ("Resolution", "Choose print quality vs speed"),
             ("Review", "Review settings and start processing"),
         ]
-    
+        self._load_white_defaults()
+
+    def _load_white_defaults(self) -> None:
+        d = self.selected_profile.white_ink_defaults
+        self.white = {
+            "w1_mode": d.get("w1_mode", "invaginate"),
+            "w1_choke_mm": float(d.get("w1_choke_mm", 0.2)),
+            "w1_spread_mm": float(d.get("w1_spread_mm", 0.0)),
+            "w2_mode": d.get("w2_mode", "extend"),
+            "w2_choke_mm": float(d.get("w2_choke_mm", 0.0)),
+            "w2_spread_mm": float(d.get("w2_spread_mm", 0.2)),
+        }
+
     def show(self) -> None:
         """Show the wizard window."""
         if dpg.does_item_exist(self.window_tag):
             dpg.delete_item(self.window_tag)
-        
+
+        vw, vh = dpg.get_viewport_client_width(), dpg.get_viewport_client_height()
         with dpg.window(label="Printer Setup Wizard", tag=self.window_tag,
-                       modal=True, width=700, height=550,
-                       no_close=True, no_collapse=True):
-            # Progress indicator
-            with dpg.group(horizontal=True, tag="wizard_progress"):
-                for i, (name, desc) in enumerate(self.steps):
-                    color = (100, 200, 100) if i <= self.current_step else (100, 100, 100)
-                    dpg.add_text(f"  {i+1}. {name}  ", color=color)
-                    if i < len(self.steps) - 1:
-                        dpg.add_text(" → ", color=(80, 80, 80))
-            
+                        modal=True, width=720, height=520,
+                        pos=(max(0, (vw - 720) // 2), max(0, (vh - 520) // 2)),
+                        no_collapse=True, on_close=self._on_cancel):
+            dpg.add_group(horizontal=True, tag="wizard_progress")
             dpg.add_separator()
-            
-            # Step content
-            with dpg.child_window(tag="wizard_content", height=-80, border=False):
-                self._render_step()
-            
+            dpg.add_child_window(tag="wizard_content", height=-40, border=False)
             dpg.add_separator()
-            
-            # Navigation buttons
             with dpg.group(horizontal=True):
-                dpg.add_button(label="Back", callback=self._on_back, 
-                              enabled=self.current_step > 0, tag="wizard_back")
+                dpg.add_button(label="Back", callback=self._on_back, tag="wizard_back")
                 dpg.add_button(label="Cancel", callback=self._on_cancel)
-                dpg.add_button(label="Next", callback=self._on_next, 
-                              tag="wizard_next")
-                dpg.add_button(label="Finish", callback=self._on_finish, 
-                              show=False, tag="wizard_finish")
-    
+                dpg.add_button(label="Next", callback=self._on_next, tag="wizard_next")
+                dpg.add_button(label="Finish", callback=self._on_finish, tag="wizard_finish")
+        self._update_ui()
+
+    # ---- steps -------------------------------------------------------------
+    def _render_progress(self) -> None:
+        dpg.delete_item("wizard_progress", children_only=True)
+        for i, (name, _desc) in enumerate(self.steps):
+            color = (100, 200, 100) if i <= self.current_step else (110, 110, 110)
+            dpg.add_text(f"{i+1}. {name}", color=color, parent="wizard_progress")
+            if i < len(self.steps) - 1:
+                dpg.add_text(">", color=(80, 80, 80), parent="wizard_progress")
+
     def _render_step(self) -> None:
-        """Render current step content."""
         dpg.delete_item("wizard_content", children_only=True)
-        
-        if self.current_step == 0:
-            self._step_printer()
-        elif self.current_step == 1:
-            self._step_icc()
-        elif self.current_step == 2:
-            self._step_white_ink()
-        elif self.current_step == 3:
-            self._step_resolution()
-        elif self.current_step == 4:
-            self._step_review()
-    
+        [self._step_printer, self._step_icc, self._step_white_ink,
+         self._step_resolution, self._step_review][self.current_step]()
+
     def _step_printer(self) -> None:
-        """Step 1: Select printer."""
-        dpg.add_text("Select Your Printer", parent="wizard_content")
-        dpg.add_text("Choose the printer model you're using:", parent="wizard_content")
-        dpg.add_separator(parent="wizard_content")
-        
-        profiles = get_builtin_profiles()
-        for profile_id, profile in profiles.items():
-            with dpg.group(horizontal=True, parent="wizard_content"):
-                selected = (profile_id == "vf13_pro_panda")
-                dpg.add_checkbox(label="", default_value=selected, 
-                               callback=lambda s, a, p=profile: setattr(self, 'selected_profile', p),
-                               parent="wizard_content")
-                with dpg.group(parent="wizard_content"):
-                    dpg.add_text(profile.name)
-                    dpg.add_text(f"  {profile.manufacturer} {profile.model} - {profile.print_width_mm}mm wide", 
-                               color=(180, 180, 180))
-                    if profile.notes:
-                        dpg.add_text(f"  {profile.notes}", color=(150, 150, 150))
-    
+        c = "wizard_content"
+        dpg.add_text("Select Your Printer", parent=c)
+        dpg.add_separator(parent=c)
+        names = [p.name for p in self.profiles.values()]
+        dpg.add_radio_button(items=names, default_value=self.selected_profile.name,
+                             callback=self._on_printer_selected, parent=c)
+        dpg.add_spacer(height=8, parent=c)
+        p = self.selected_profile
+        dpg.add_text(f"{p.manufacturer} {p.model} - {p.print_width_mm}mm wide",
+                     color=(180, 180, 180), parent=c)
+        if p.notes:
+            dpg.add_text(p.notes, color=(150, 150, 150), wrap=660, parent=c)
+
+    def _on_printer_selected(self, sender, app_data) -> None:
+        for p in self.profiles.values():
+            if p.name == app_data:
+                self.selected_profile = p
+                if p.resolutions:
+                    self.selected_resolution = p.resolutions[0]
+                self._load_white_defaults()
+        self._render_step()
+
     def _step_icc(self) -> None:
-        """Step 2: ICC Profile."""
-        dpg.add_text("Color Profile (ICC)", parent="wizard_content")
-        dpg.add_text("Load an ICC profile for your printer/ink/fabric combination:", parent="wizard_content")
-        dpg.add_separator(parent="wizard_content")
-        
-        with dpg.group(horizontal=True, parent="wizard_content"):
-            dpg.add_input_text(label="Profile Path", default_value=self.icc_profile_path,
-                             width=400, readonly=True, tag="icc_path_input")
-            dpg.add_button(label="Browse...", callback=self._browse_icc, parent="wizard_content")
-        
-        dpg.add_text("If you don't have a custom profile, you can use the built-in sRGB profile.", 
-                    color=(180, 180, 180), parent="wizard_content", wrap=650)
-    
+        c = "wizard_content"
+        dpg.add_text("Color Profile (ICC)", parent=c)
+        dpg.add_text("Load an ICC profile for your printer/ink/fabric combination:", parent=c)
+        dpg.add_separator(parent=c)
+        with dpg.group(horizontal=True, parent=c):
+            dpg.add_input_text(label="Profile", default_value=self.icc_profile_path,
+                               width=420, readonly=True, tag="icc_path_input")
+            dpg.add_button(label="Browse...", callback=self._browse_icc)
+            dpg.add_button(label="Clear", callback=lambda: self._on_icc_selected("", clear=True))
+        dpg.add_text("Without a custom profile, the built-in sRGB profile is used.",
+                     color=(180, 180, 180), parent=c, wrap=660)
+
     def _step_white_ink(self) -> None:
-        """Step 3: White Ink Configuration."""
-        dpg.add_text("White Ink Underbase", parent="wizard_content")
-        dpg.add_text("Configure white ink choke/spread for your printer:", parent="wizard_content")
-        dpg.add_separator(parent="wizard_content")
-        
-        # VF13 Pro defaults
-        defaults = self.selected_profile.white_ink_defaults
-        
-        dpg.add_text("W1 (First White Channel):", parent="wizard_content")
-        with dpg.group(horizontal=True, parent="wizard_content"):
-            dpg.add_combo(label="Mode", items=["invaginate", "extend", "normal"],
-                         default_value=defaults.get("w1_mode", "invaginate"),
-                         tag="w1_mode", width=150, parent="wizard_content")
-            dpg.add_slider_float(label="Choke (mm)", default_value=defaults.get("w1_choke_mm", 0.2),
-                               min_value=0, max_value=5, tag="w1_choke", parent="wizard_content")
-            dpg.add_slider_float(label="Spread (mm)", default_value=defaults.get("w1_spread_mm", 0),
-                               min_value=0, max_value=5, tag="w1_spread", parent="wizard_content")
-        
-        dpg.add_text("W2 (Second White Channel):", parent="wizard_content")
-        with dpg.group(horizontal=True, parent="wizard_content"):
-            dpg.add_combo(label="Mode", items=["invaginate", "extend", "normal"],
-                         default_value=defaults.get("w2_mode", "extend"),
-                         tag="w2_mode", width=150, parent="wizard_content")
-            dpg.add_slider_float(label="Choke (mm)", default_value=defaults.get("w2_choke_mm", 0),
-                               min_value=0, max_value=5, tag="w2_choke", parent="wizard_content")
-            dpg.add_slider_float(label="Spread (mm)", default_value=defaults.get("w2_spread_mm", 0.2),
-                               min_value=0, max_value=5, tag="w2_spread", parent="wizard_content")
-        
-        dpg.add_text("Note: VF13 Pro uses W1=invaginate (choke) 0.20mm, W2=extend (spread) 0.20mm", 
-                    color=(255, 200, 100), parent="wizard_content", wrap=650)
-    
+        c = "wizard_content"
+        dpg.add_text("White Ink Underbase", parent=c)
+        dpg.add_separator(parent=c)
+        for ch, title in (("w1", "W1 (First White Channel)"), ("w2", "W2 (Second White Channel)")):
+            dpg.add_text(f"{title}:", parent=c)
+            dpg.add_combo(label=f"Mode##{ch}", items=["invaginate", "extend", "normal"],
+                          default_value=self.white[f"{ch}_mode"], width=150, parent=c,
+                          callback=lambda s, a, k=f"{ch}_mode": self.white.__setitem__(k, a))
+            dpg.add_slider_float(label=f"Choke (mm)##{ch}", default_value=self.white[f"{ch}_choke_mm"],
+                                 min_value=0, max_value=5, width=300, parent=c,
+                                 callback=lambda s, a, k=f"{ch}_choke_mm": self.white.__setitem__(k, a))
+            dpg.add_slider_float(label=f"Spread (mm)##{ch}", default_value=self.white[f"{ch}_spread_mm"],
+                                 min_value=0, max_value=5, width=300, parent=c,
+                                 callback=lambda s, a, k=f"{ch}_spread_mm": self.white.__setitem__(k, a))
+            dpg.add_spacer(height=6, parent=c)
+        dpg.add_text("Note: VF13 Pro uses W1=invaginate (choke) 0.20mm, W2=extend (spread) 0.20mm",
+                     color=(255, 200, 100), parent=c, wrap=660)
+
     def _step_resolution(self) -> None:
-        """Step 4: Resolution."""
-        dpg.add_text("Print Resolution", parent="wizard_content")
-        dpg.add_text("Choose between quality and speed:", parent="wizard_content")
-        dpg.add_separator(parent="wizard_content")
-        
-        for res in self.selected_profile.resolutions:
-            with dpg.group(horizontal=True, parent="wizard_content"):
-                is_default = (res == self.selected_profile.resolutions[0])
-                dpg.add_checkbox(label="", default_value=is_default,
-                               callback=lambda s, a, r=res: setattr(self, 'selected_resolution', r),
-                               parent="wizard_content")
-                with dpg.group(parent="wizard_content"):
-                    dpg.add_text(f"{res['name']}: {res['dpi_x']}x{res['dpi_y']} DPI, {res['passes']}-pass")
-    
+        c = "wizard_content"
+        dpg.add_text("Print Resolution", parent=c)
+        dpg.add_text("Choose between quality and speed:", parent=c)
+        dpg.add_separator(parent=c)
+        labels = [self._res_label(r) for r in self.selected_profile.resolutions]
+        dpg.add_radio_button(items=labels, default_value=self._res_label(self.selected_resolution),
+                             callback=self._on_resolution_selected, parent=c)
+
+    @staticmethod
+    def _res_label(res: Dict[str, Any]) -> str:
+        return f"{res['name']}: {res['dpi_x']}x{res['dpi_y']} DPI, {res['passes']}-pass"
+
+    def _on_resolution_selected(self, sender, app_data) -> None:
+        for r in self.selected_profile.resolutions:
+            if self._res_label(r) == app_data:
+                self.selected_resolution = r
+
     def _step_review(self) -> None:
-        """Step 5: Review settings."""
-        dpg.add_text("Review Settings", parent="wizard_content")
-        dpg.add_separator(parent="wizard_content")
-        
-        dpg.add_text(f"Printer: {self.selected_profile.name}", parent="wizard_content")
-        dpg.add_text(f"Resolution: {self.selected_resolution['name']} ({self.selected_resolution['dpi_x']}x{self.selected_resolution['dpi_y']})", 
-                    parent="wizard_content")
-        dpg.add_text(f"ICC Profile: {self.icc_profile_path or 'Built-in sRGB'}", parent="wizard_content")
-        
-        dpg.add_separator(parent="wizard_content")
-        dpg.add_text("White Ink:", parent="wizard_content")
-        w1_mode = dpg.get_value("w1_mode") if dpg.does_item_exist("w1_mode") else "invaginate"
-        w1_choke = dpg.get_value("w1_choke") if dpg.does_item_exist("w1_choke") else 0.2
-        w2_mode = dpg.get_value("w2_mode") if dpg.does_item_exist("w2_mode") else "extend"
-        w2_spread = dpg.get_value("w2_spread") if dpg.does_item_exist("w2_spread") else 0.2
-        dpg.add_text(f"  W1: {w1_mode} choke={w1_choke}mm", parent="wizard_content")
-        dpg.add_text(f"  W2: {w2_mode} spread={w2_spread}mm", parent="wizard_content")
-        
-        dpg.add_separator(parent="wizard_content")
-        dpg.add_text("Click Finish to apply settings and add white ink filter to your workflow.", 
-                    color=(100, 200, 100), parent="wizard_content", wrap=650)
-    
+        c = "wizard_content"
+        r = self.selected_resolution
+        w = self.white
+        dpg.add_text("Review Settings", parent=c)
+        dpg.add_separator(parent=c)
+        dpg.add_text(f"Printer: {self.selected_profile.name}", parent=c)
+        dpg.add_text(f"Resolution: {r['name']} ({r['dpi_x']}x{r['dpi_y']})", parent=c)
+        dpg.add_text(f"ICC Profile: {self.icc_profile_path or 'Built-in sRGB'}", parent=c)
+        dpg.add_separator(parent=c)
+        dpg.add_text("White Ink:", parent=c)
+        dpg.add_text(f"  W1: {w['w1_mode']}  choke={w['w1_choke_mm']:.2f}mm  spread={w['w1_spread_mm']:.2f}mm", parent=c)
+        dpg.add_text(f"  W2: {w['w2_mode']}  choke={w['w2_choke_mm']:.2f}mm  spread={w['w2_spread_mm']:.2f}mm", parent=c)
+        dpg.add_separator(parent=c)
+        dpg.add_text("Click Finish to add a White Ink filter with these settings.",
+                     color=(100, 200, 100), parent=c, wrap=660)
+
+    # ---- ICC browse ----------------------------------------------------------
     def _browse_icc(self) -> None:
-        with dpg.file_dialog(
-            directory_selector=False, show=True,
-            callback=lambda s, a: self._on_icc_selected(a.get("file_path_name", "")),
-            tag="icc_browse_dialog",
-            width=600, height=400
-        ):
-            pass
-    
-    def _on_icc_selected(self, path: str) -> None:
-        if path:
+        tag = "icc_browse_dialog"
+        if dpg.does_item_exist(tag):
+            dpg.delete_item(tag)
+        with dpg.file_dialog(directory_selector=False, show=True, modal=True,
+                             width=760, height=460, tag=tag,
+                             callback=lambda s, a: self._on_icc_selected(a.get("file_path_name", ""))):
+            dpg.add_file_extension("ICC profiles (*.icc *.icm){.icc,.icm}", color=(150, 255, 150, 255))
+            dpg.add_file_extension(".*")
+
+    def _on_icc_selected(self, path: str, clear: bool = False) -> None:
+        if path or clear:
             self.icc_profile_path = path
             if dpg.does_item_exist("icc_path_input"):
                 dpg.set_value("icc_path_input", path)
-    
+
+    # ---- navigation ----------------------------------------------------------
     def _on_back(self) -> None:
         self.current_step = max(0, self.current_step - 1)
         self._update_ui()
-    
+
     def _on_next(self) -> None:
         if self.current_step < len(self.steps) - 1:
             self.current_step += 1
             self._update_ui()
-    
-    def _on_cancel(self) -> None:
+
+    def _on_cancel(self, *args) -> None:
         if dpg.does_item_exist(self.window_tag):
             dpg.delete_item(self.window_tag)
-    
+
     def _on_finish(self) -> None:
-        # Apply settings
         self._apply_settings()
-        
-        if dpg.does_item_exist(self.window_tag):
-            dpg.delete_item(self.window_tag)
-        
+        self._on_cancel()
         if self.on_complete:
             self.on_complete(self.selected_profile)
-    
+
     def _update_ui(self) -> None:
-        """Update wizard UI for current step."""
-        # Update progress
-        for i, (name, desc) in enumerate(self.steps):
-            if dpg.does_item_exist(f"wizard_progress"):
-                # Re-render progress
-                pass
-        
-        # Update buttons
+        last = len(self.steps) - 1
         dpg.configure_item("wizard_back", enabled=self.current_step > 0)
-        dpg.configure_item("wizard_next", show=self.current_step < len(self.steps) - 1)
-        dpg.configure_item("wizard_finish", show=self.current_step == len(self.steps) - 1)
-        
+        dpg.configure_item("wizard_next", show=self.current_step < last)
+        dpg.configure_item("wizard_finish", show=self.current_step == last)
+        self._render_progress()
         self._render_step()
-    
+
     def _apply_settings(self) -> None:
         """Apply wizard settings to model."""
-        # Add white ink filter with configured settings
+        w = self.white
         white_filter = WhiteInkFilter(
-            enabled=True,
-            w1_enabled=True,
-            w1_mode=dpg.get_value("w1_mode") if dpg.does_item_exist("w1_mode") else "invaginate",
-            w1_choke_mm=dpg.get_value("w1_choke") if dpg.does_item_exist("w1_choke") else 0.2,
-            w1_spread_mm=dpg.get_value("w1_spread") if dpg.does_item_exist("w1_spread") else 0,
-            w2_enabled=True,
-            w2_mode=dpg.get_value("w2_mode") if dpg.does_item_exist("w2_mode") else "extend",
-            w2_choke_mm=dpg.get_value("w2_choke") if dpg.does_item_exist("w2_choke") else 0,
-            w2_spread_mm=dpg.get_value("w2_spread") if dpg.does_item_exist("w2_spread") else 0.2,
+            w1_enabled=True, w1_mode=w["w1_mode"],
+            w1_choke_mm=w["w1_choke_mm"], w1_spread_mm=w["w1_spread_mm"],
+            w2_enabled=True, w2_mode=w["w2_mode"],
+            w2_choke_mm=w["w2_choke_mm"], w2_spread_mm=w["w2_spread_mm"],
         )
         self.model.add_filter(white_filter)
-        
-        # Store printer profile info in project
-        if self.model.project:
-            self.model.project.printer_profile = self.selected_profile.name
+        if self.icc_profile_path:
+            try:
+                from impresionrip.core import color_manager
+                color_manager.load_profile(self.icc_profile_path)
+            except Exception as e:
+                print(f"Could not load ICC profile: {e}")

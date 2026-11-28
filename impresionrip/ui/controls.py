@@ -251,6 +251,10 @@ class ColorTransparencyPanel(FilterControlPanel):
         dpg.add_text("+ cuts deeper into the design, - keeps more around it",
                      color=HINT, parent=parent)
         self._param_widget(parent, "defringe", label="Clean edge color (no halo)")
+        self._param_widget(parent, "edge_clean_strength", label="Edge clean %")
+        self._param_widget(parent, "edge_clean_width", label="Edge width (px)")
+        self._param_widget(parent, "despeckle", label="Remove specks (px)")
+        self._param_widget(parent, "fill_holes", label="Fill holes (px)")
         self._param_widget(parent, "contiguous", label="Contiguous (keep same color inside design)")
         self._param_widget(parent, "invert_mask", label="Invert (keep only these colors)")
         self._param_widget(parent, "preview_mode", label="Preview", choices_labels=self.PREVIEW_LABELS)

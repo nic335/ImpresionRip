@@ -166,6 +166,10 @@ class TransparencyCard(FilterCard):
         lay.addWidget(self.param_widget("cut_edge", "Cut edge", suffix=" px"))
         lay.addWidget(muted("+ cuts deeper into the design, − keeps more around it"))
         lay.addWidget(self.param_widget("defringe", "Clean edge color (no halo)"))
+        lay.addWidget(self.param_widget("edge_clean_strength", "Edge clean", suffix=" %"))
+        lay.addWidget(self.param_widget("edge_clean_width", "Edge width", suffix=" px"))
+        lay.addWidget(self.param_widget("despeckle", "Remove specks", suffix=" px"))
+        lay.addWidget(self.param_widget("fill_holes", "Fill holes", suffix=" px"))
         lay.addWidget(self.param_widget("contiguous", "Contiguous (keep same color inside design)"))
         lay.addWidget(self.param_widget("invert_mask", "Invert (keep only these colors)"))
         lay.addWidget(self.param_widget("preview_mode", "Preview",

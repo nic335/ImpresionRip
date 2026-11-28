@@ -127,6 +127,21 @@ class ColorTransparencyFilter(Filter):
         FilterParameter(name="defringe", label="Clean Edge Color", param_type="bool", default=True,
                         description="Removes the tint of the removed color from the outermost "
                                     "kept pixels (no white/colored halo). Opacity is not changed."),
+        FilterParameter(name="edge_clean_strength", label="Edge Clean %", param_type="float",
+                        default=100.0, min_value=0.0, max_value=100.0, step=1.0,
+                        description="How strongly edge pixels are recolored toward the design color. "
+                                    "0 = leave edge colors untouched."),
+        FilterParameter(name="edge_clean_width", label="Edge Width (px)", param_type="int", default=2,
+                        min_value=1, max_value=8,
+                        description="How many pixels in from the cut get their color cleaned."),
+        FilterParameter(name="despeckle", label="Remove Specks (px)", param_type="int", default=0,
+                        min_value=0, max_value=200,
+                        description="Kept bits smaller than this many pixels (stray noise left in the "
+                                    "removed area) become transparent too. 0 = off."),
+        FilterParameter(name="fill_holes", label="Fill Holes (px)", param_type="int", default=0,
+                        min_value=0, max_value=500,
+                        description="Removed spots inside the design smaller than this many pixels are "
+                                    "kept solid (e.g. highlights that matched the background). 0 = off."),
     ]
 
     def __init__(self, **kwargs):
@@ -255,23 +270,35 @@ class ColorTransparencyFilter(Filter):
             else:
                 removed = ndimage.binary_erosion(removed, structure=disk, border_value=1)
 
+        # Clean up small islands: specks left in the removed area, holes inside the design
+        speck_px = int(self._params.get("despeckle", 0))
+        hole_px = int(self._params.get("fill_holes", 0))
+        if (speck_px > 0 or hole_px > 0) and removed.any():
+            from scipy import ndimage
+            if hole_px > 0:
+                lab, n = ndimage.label(removed)
+                if n:
+                    sizes = np.bincount(lab.ravel())
+                    touches = np.zeros(n + 1, bool)
+                    touches[np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))] = True
+                    small = (sizes < hole_px) & ~touches
+                    small[0] = False
+                    removed = removed & ~small[lab]
+            if speck_px > 0:
+                lab, n = ndimage.label(~removed)
+                if n:
+                    sizes = np.bincount(lab.ravel())
+                    small = sizes < speck_px
+                    small[0] = False
+                    removed = removed | small[lab]
+
         # Clean edge color: the outermost kept pixels are usually a blend of the design
-        # and the removed color (anti-aliasing). Un-mix the removed color from them so
-        # no halo remains. Opacity stays as-is: the edge is a hard cut.
+        # and the removed color (anti-aliasing), which shows as a halo. Opacity stays
+        # as-is (hard cut), so we must never *invent* colors here: dividing the
+        # removed color out amplifies mostly-background pixels into bright rims.
         if (self._params.get("defringe", True) and not self._params.get("invert_mask", False)
                 and removed.any()):
-            from scipy import ndimage
-            band = ndimage.binary_dilation(removed, iterations=FRINGE_BAND_PX) & ~removed
-            band &= best >= 0
-            if band.any():
-                colors = np.array([t.color for t in self._targets], dtype=np.float32)
-                bg = colors[best[band]]
-                c = result[band, :3]
-                up = np.where(c > bg, (c - bg) / np.maximum(1.0 - bg, 1e-4), 0.0)
-                down = np.where(c < bg, (bg - c) / np.maximum(bg, 1e-4), 0.0)
-                a = np.clip(np.max(np.maximum(up, down), axis=1), 0.0, 1.0)
-                fg = np.where(a[:, None] > 0.05, (c - bg) / np.maximum(a[:, None], 1e-4) + bg, c)
-                result[band, :3] = np.clip(fg, 0.0, 1.0)
+            self._clean_edge_colors(result, removed, best)
 
         alpha = np.where(removed, 0.0, result[:, :, 3]).astype(np.float32)
         result[:, :, 3] = alpha
@@ -285,6 +312,47 @@ class ColorTransparencyFilter(Filter):
         elif preview_mode == "original":
             return image
         return result
+
+    def _clean_edge_colors(self, result: np.ndarray, removed: np.ndarray, best: np.ndarray) -> None:
+        """Replace the removed color's contribution in edge pixels with nearby design color.
+
+        For each kept pixel within `edge_clean_width` px of the cut:
+          ref = color of the nearest "solid" design pixel (well inside the kept area)
+          bg  = the removed target color closest to that pixel
+        If the pixel lies on the blend line bg -> ref (it is an anti-aliasing mix), the
+        bg part is swapped for ref:  c + (1 - t) * (ref - bg). That moves the pixel toward
+        the real design color and never beyond it, so no new (shiny) colors appear.
+        Pixels that aren't such a blend (fine outlines, other colors) or that have no
+        solid design nearby (isolated specks) are left unchanged.
+        """
+        from scipy import ndimage
+        strength = float(np.clip(self._params.get("edge_clean_strength", 100.0), 0.0, 100.0)) / 100.0
+        width = int(np.clip(self._params.get("edge_clean_width", FRINGE_BAND_PX), 1, 8))
+        if strength <= 0.0:
+            return
+        band = ndimage.binary_dilation(removed, iterations=width) & ~removed & (best >= 0)
+        if not band.any():
+            return
+        solid = ~removed & ~ndimage.binary_dilation(removed, iterations=width + 2)
+        if not solid.any():
+            return
+        dist, (iy, ix) = ndimage.distance_transform_edt(~solid, return_indices=True)
+        by, bx = np.nonzero(band)
+        near = dist[by, bx] <= width + 6  # solid design close enough to trust
+        by, bx = by[near], bx[near]
+        if by.size == 0:
+            return
+        colors = np.array([t.color for t in self._targets], dtype=np.float32)
+        c = result[by, bx, :3]
+        ref = result[iy[by, bx], ix[by, bx], :3]
+        bg = colors[best[by, bx]]
+        d = ref - bg
+        dd = np.maximum((d * d).sum(axis=1), 1e-6)
+        t = np.clip(((c - bg) * d).sum(axis=1) / dd, 0.0, 1.0)  # share of design color
+        resid = np.linalg.norm(c - (bg + t[:, None] * d), axis=1)  # distance from blend line
+        blend = (resid <= 0.12) & (dd > 0.01)  # explained as design/background mix
+        fixed = np.clip(c + strength * (1.0 - t)[:, None] * d, 0.0, 1.0)
+        result[by[blend], bx[blend], :3] = fixed[blend]
 
     # ---------------------------------------------------------------- serialization
     def serialize(self) -> dict:

@@ -28,12 +28,50 @@ Professional fabric printing image processor for DTF/UV-DTF workflows. Built for
 
 ## Installation
 
-### From Source
-```bash
+### 1. Install Python and Git (once)
+
+You need **Python 3.10+** and **Git**. If you don't have them, run this in a Command Prompt or PowerShell, then close and reopen the window:
+
+```cmd
+winget install -e --id Python.Python.3.12 && winget install -e --id Git.Git
+```
+
+(Or download them from [python.org](https://www.python.org/downloads/) — tick **"Add python.exe to PATH"** — and [git-scm.com](https://git-scm.com/download/win).)
+
+### 2. Download ImpresionRip and install its requirements
+
+Open a **Command Prompt** in the folder where you want ImpresionRip (e.g. your Desktop) and run this one line:
+
+```cmd
+git clone https://github.com/nic335/ImpresionRip && cd ImpresionRip && python -m pip install -r requirements.txt
+```
+
+Git may ask you to sign in to GitHub the first time.
+
+<details>
+<summary>Same thing step by step (works in PowerShell too)</summary>
+
+```cmd
 git clone https://github.com/nic335/ImpresionRip
 cd ImpresionRip
-pip install -r requirements.txt
-python -m src.main
+python -m pip install -r requirements.txt
+```
+</details>
+
+### 3. Run it
+
+Double-click **`start.bat`** in the `ImpresionRip` folder, or from a command line in that folder:
+
+```cmd
+python -m impresionrip.main
+```
+
+### Updating
+
+Double-click **`update.bat`** (runs `git pull`). If an update adds new requirements, run the install again:
+
+```cmd
+python -m pip install -r requirements.txt
 ```
 
 ### Requirements
@@ -48,8 +86,8 @@ python -m src.main
 - scipy >= 1.11.0
 
 ### Optional (AI Background Removal)
-```bash
-pip install -r requirements-ai.txt
+```cmd
+python -m pip install rembg onnxruntime
 ```
 
 ## Quick Start

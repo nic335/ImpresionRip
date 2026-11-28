@@ -360,6 +360,16 @@ class HalftoneFilter(Filter):
         # Rank-normalize so coverage maps to exact ink fraction
         return _rank_uniform(noise)
 
+    def ramp_preview(self, layer: HalftoneLayer, w: int = 360, h: int = 44) -> np.ndarray:
+        """Boolean ink mask for a 0 -> 100% tone ramp with this screen's settings
+        (actual pixel size) - used by the UIs to show what the dots look like."""
+        t = np.repeat(np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :], h, axis=0)
+        cov = self.apply_dot_limits(self.tone_adjust(t, layer), layer)
+        ink = cov > self._threshold_map(layer, h, w)
+        if self._params.get("invert", False):
+            ink = ~ink
+        return ink
+
     def layer_coverage(self, image: np.ndarray, layer: HalftoneLayer) -> np.ndarray:
         """Final coverage per pixel for one screen: tone -> opacity -> dot limits."""
         alpha = image[:, :, 3] if image.shape[2] >= 4 else np.ones(image.shape[:2], np.float32)

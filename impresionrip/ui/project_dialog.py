@@ -7,6 +7,7 @@ from pathlib import Path
 
 from impresionrip.core import (Project, create_project_from_image, get_builtin_profiles, VF13_PRO_PANDA)
 from impresionrip.core.filters import WhiteInkFilter
+from impresionrip.ui.controls import bind
 
 
 class ProjectDialog:
@@ -189,13 +190,13 @@ class WorkflowWizard:
             dpg.add_text(f"{title}:", parent=c)
             dpg.add_combo(label=f"Mode##{ch}", items=["invaginate", "extend", "normal"],
                           default_value=self.white[f"{ch}_mode"], width=150, parent=c,
-                          callback=lambda s, a, k=f"{ch}_mode": self.white.__setitem__(k, a))
+                          callback=bind(self.white.__setitem__, f"{ch}_mode"))
             dpg.add_slider_float(label=f"Choke (mm)##{ch}", default_value=self.white[f"{ch}_choke_mm"],
                                  min_value=0, max_value=5, width=300, parent=c,
-                                 callback=lambda s, a, k=f"{ch}_choke_mm": self.white.__setitem__(k, a))
+                                 callback=bind(self.white.__setitem__, f"{ch}_choke_mm"))
             dpg.add_slider_float(label=f"Spread (mm)##{ch}", default_value=self.white[f"{ch}_spread_mm"],
                                  min_value=0, max_value=5, width=300, parent=c,
-                                 callback=lambda s, a, k=f"{ch}_spread_mm": self.white.__setitem__(k, a))
+                                 callback=bind(self.white.__setitem__, f"{ch}_spread_mm"))
             dpg.add_spacer(height=6, parent=c)
         dpg.add_text("Note: VF13 Pro uses W1=invaginate (choke) 0.20mm, W2=extend (spread) 0.20mm",
                      color=(255, 200, 100), parent=c, wrap=660)

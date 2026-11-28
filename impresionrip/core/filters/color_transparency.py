@@ -1,14 +1,17 @@
 """Color to Transparency filter - makes selected colors transparent.
 
+The cut is always hard: every pixel is either kept as-is or fully transparent,
+there is no transparency gradient at the edge.
+
 Matching is done in CIELAB (perceptual) space, so a tolerance behaves the same
 for light and dark colors. Options:
-  * per-color tolerance + softness (soft edge band beyond the tolerance)
+  * per-color tolerance: how different a color may be and still be removed
   * contiguous mode: only remove regions connected to the picked points
     (or touching the image border when a color has no picked points), so the
     same color inside the design is kept - like a magic wand
-  * fringe removal: un-mixes the removed color from semi-transparent edge
-    pixels, killing the white/colored halo around the design
-  * edge choke: shrinks the remaining opaque area by N pixels
+  * cut edge (px): move the cut deeper into the design or keep more around it
+  * clean edge color: un-mix the removed color from the outermost kept pixels
+    (no white/colored halo) without changing their opacity
 """
 
 from __future__ import annotations
@@ -19,10 +22,16 @@ from typing import List, Tuple, Optional
 
 from .base import Filter, FilterParameter, register_filter
 
-# Tolerance/softness are stored 0-1 and mapped to CIELAB Delta-E 0-100
+# Tolerance is stored 0-1 and mapped to CIELAB Delta-E 0-100
 DELTA_E_SCALE = 100.0
-# Width (px) of the edge band where fringe removal un-mixes the removed color
+# Width (px) of the band of kept pixels whose color is cleaned next to the cut
 FRINGE_BAND_PX = 2
+
+
+def _disk(r: int) -> np.ndarray:
+    """Round structuring element of radius r (pixels)."""
+    y, x = np.mgrid[-r:r + 1, -r:r + 1]
+    return (x * x + y * y) <= r * r + r
 
 
 @dataclass
@@ -30,7 +39,7 @@ class ColorTarget:
     """A single target color with tolerance settings."""
     color: Tuple[float, float, float]  # RGB 0-1
     tolerance: float = 0.1  # 0-1  (x100 = Delta-E)
-    feather: float = 0.0  # 0-1  soft band beyond tolerance (x100 = Delta-E)
+    feather: float = 0.0  # unused (cut is hard); kept for project compatibility
     enabled: bool = True
     seeds: List[Tuple[float, float]] = field(default_factory=list)  # normalized (x, y) picks
 
@@ -107,16 +116,17 @@ class ColorTransparencyFilter(Filter):
                         description="What to show in preview"),
         FilterParameter(name="invert_mask", label="Invert Mask", param_type="bool", default=False,
                         description="Invert the transparency mask (keep only selected colors)"),
-        FilterParameter(name="global_feather", label="Global Softness", param_type="float",
-                        default=0.0, min_value=0.0, max_value=0.5, step=0.01,
-                        description="Extra soft edge band added to every color"),
         FilterParameter(name="contiguous", label="Contiguous", param_type="bool", default=False,
                         description="Only remove areas connected to the picked points "
                                     "(or touching the image border)"),
-        FilterParameter(name="defringe", label="Remove Fringe", param_type="bool", default=True,
-                        description="Un-mix the removed color from semi-transparent edges (no halo)"),
-        FilterParameter(name="edge_choke", label="Edge Choke (px)", param_type="int", default=0,
-                        min_value=0, max_value=10, description="Shrink the remaining design edge"),
+        FilterParameter(name="cut_edge", label="Cut Edge (px)", param_type="int", default=0,
+                        min_value=-10, max_value=10,
+                        description="Moves where the cut happens. Positive = cut deeper into the "
+                                    "design, negative = keep more around it. The cut is always "
+                                    "hard: pixels are either kept or fully transparent."),
+        FilterParameter(name="defringe", label="Clean Edge Color", param_type="bool", default=True,
+                        description="Removes the tint of the removed color from the outermost "
+                                    "kept pixels (no white/colored halo). Opacity is not changed."),
     ]
 
     def __init__(self, **kwargs):
@@ -167,7 +177,7 @@ class ColorTransparencyFilter(Filter):
 
     # ---------------------------------------------------------------- processing
     def compute_mask(self, image: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Return (mask 0-1 where 1 = remove, index of the closest target color per pixel)."""
+        """Return (mask 0/1 where 1 = remove, index of the closest target color per pixel)."""
         h, w = image.shape[:2]
         combined = np.zeros((h, w), dtype=np.float32)
         best = np.full((h, w), -1, dtype=np.int32)
@@ -177,19 +187,13 @@ class ColorTransparencyFilter(Filter):
             return combined, best
 
         lab = rgb_to_lab(image[:, :, :3])
-        global_soft = float(self._params.get("global_feather", 0.0))
         contiguous = bool(self._params.get("contiguous", False))
 
         for i, t in active:
             target_lab = rgb_to_lab(np.array(t.color, dtype=np.float32))
             dist = np.sqrt(np.sum((lab - target_lab) ** 2, axis=2))
             tol = max(0.0, t.tolerance) * DELTA_E_SCALE
-            soft = max(0.0, t.feather + global_soft) * DELTA_E_SCALE
-            if soft > 0:
-                m = 1.0 - np.clip((dist - tol) / soft, 0.0, 1.0)
-                m = m * m * (3.0 - 2.0 * m)  # smoothstep
-            else:
-                m = (dist <= tol).astype(np.float32)
+            m = (dist <= tol).astype(np.float32)  # hard cut: in or out, no gradient
 
             if contiguous:
                 m = m * self._connected_region(m > 0, t.seeds, w, h)
@@ -236,40 +240,42 @@ class ColorTransparencyFilter(Filter):
 
         result = image.astype(np.float32, copy=True)
         mask, best = self.compute_mask(image)
-
+        removed = mask >= 0.5
         if self._params.get("invert_mask", False):
-            mask = 1.0 - mask
+            removed = ~removed
 
-        alpha = result[:, :, 3] * (1.0 - mask)
-
-        # Fringe removal ("color to alpha" un-mixing) on edge pixels: anti-aliased
-        # edges are a blend  pixel = a * design + (1 - a) * removed_color.  Solve for
-        # the smallest a that explains the pixel and recover the design color, so no
-        # halo of the removed color is left around the design.
-        if self._params.get("defringe", True) and not self._params.get("invert_mask", False):
+        # Move the cut edge: positive grows the removed area into the design,
+        # negative shrinks it (keeps more pixels around the design).
+        cut = int(self._params.get("cut_edge", 0))
+        if cut and removed.any():
             from scipy import ndimage
-            removed = mask >= 0.5
-            if removed.any():
-                band = ndimage.binary_dilation(removed, iterations=FRINGE_BAND_PX) & ~removed
-                band |= (mask > 0.0) & (mask < 0.5)
-                band &= best >= 0
-                if band.any():
-                    colors = np.array([t.color for t in self._targets], dtype=np.float32)
-                    bg = colors[best[band]]
-                    c = result[band, :3]
-                    up = np.where(c > bg, (c - bg) / np.maximum(1.0 - bg, 1e-4), 0.0)
-                    down = np.where(c < bg, (bg - c) / np.maximum(bg, 1e-4), 0.0)
-                    a = np.clip(np.max(np.maximum(up, down), axis=1), 0.0, 1.0)
-                    fg = np.where(a[:, None] > 1e-4,
-                                  (c - bg) / np.maximum(a[:, None], 1e-4) + bg, c)
-                    result[band, :3] = np.clip(fg, 0.0, 1.0)
-                    alpha[band] = np.minimum(alpha[band], result[band, 3] * a)
+            disk = _disk(abs(cut))
+            if cut > 0:
+                removed = ndimage.binary_dilation(removed, structure=disk)
+            else:
+                removed = ndimage.binary_erosion(removed, structure=disk, border_value=1)
 
-        choke = int(self._params.get("edge_choke", 0))
-        if choke > 0:
+        # Clean edge color: the outermost kept pixels are usually a blend of the design
+        # and the removed color (anti-aliasing). Un-mix the removed color from them so
+        # no halo remains. Opacity stays as-is: the edge is a hard cut.
+        if (self._params.get("defringe", True) and not self._params.get("invert_mask", False)
+                and removed.any()):
             from scipy import ndimage
-            alpha = ndimage.grey_erosion(alpha, size=(2 * choke + 1, 2 * choke + 1))
+            band = ndimage.binary_dilation(removed, iterations=FRINGE_BAND_PX) & ~removed
+            band &= best >= 0
+            if band.any():
+                colors = np.array([t.color for t in self._targets], dtype=np.float32)
+                bg = colors[best[band]]
+                c = result[band, :3]
+                up = np.where(c > bg, (c - bg) / np.maximum(1.0 - bg, 1e-4), 0.0)
+                down = np.where(c < bg, (bg - c) / np.maximum(bg, 1e-4), 0.0)
+                a = np.clip(np.max(np.maximum(up, down), axis=1), 0.0, 1.0)
+                fg = np.where(a[:, None] > 0.05, (c - bg) / np.maximum(a[:, None], 1e-4) + bg, c)
+                result[band, :3] = np.clip(fg, 0.0, 1.0)
+
+        alpha = np.where(removed, 0.0, result[:, :, 3]).astype(np.float32)
         result[:, :, 3] = alpha
+        result[removed] = 0.0  # empty pixels carry no color or extra ink (W1/W2...)
 
         preview_mode = self._params.get("preview_mode", "result")
         if preview_mode == "mask":

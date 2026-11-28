@@ -49,6 +49,19 @@ def tip(text: str, item=None) -> None:
         dpg.add_text(text, wrap=320)
 
 
+def bind(fn, *args):
+    """DPG callback that calls fn(*args, value).
+
+    DPG decides how many arguments to pass (sender, app_data, user_data) by counting
+    the callback's parameters, so a lambda with a 3rd default-argument parameter used to
+    capture a loop variable receives user_data (None) there instead. This wrapper always
+    takes exactly (sender, app_data).
+    """
+    def callback(sender, app_data):
+        return fn(*args, app_data)
+    return callback
+
+
 class FilterControlPanel:
     """Base class for filter control panels."""
 
@@ -89,7 +102,7 @@ class FilterControlPanel:
             with dpg.group(horizontal=True):
                 dpg.add_checkbox(label="On", default_value=self.filter.enabled,
                                  callback=lambda s, a: self.host.on_enable_change(self.index, a),
-                                 tag=f"{self.prefix}_enabled")
+                                 tag=f"{self.prefix}_on")
                 tip("Turn this filter on/off without losing its settings")
                 dpg.add_spacer(width=6)
                 dpg.add_button(label=" Up ", small=True, enabled=self.index > 0,
@@ -113,6 +126,8 @@ class FilterControlPanel:
     def _create_parameters(self, parent) -> None:
         """Create parameter widgets based on filter PARAMETERS."""
         for param in self.filter.PARAMETERS:
+            if param.name == "enabled":
+                continue  # duplicates the header's On checkbox
             self._param_widget(parent, param.name)
 
     def _param_widget(self, parent, name: str, label: Optional[str] = None,
@@ -121,10 +136,11 @@ class FilterControlPanel:
         param = self._param_def(name)
         if param is None:
             return
-        tag = f"{self.prefix}_{param.name}"
+        # "_p_" namespace keeps setting names from clashing with panel tags (_on, _params...)
+        tag = f"{self.prefix}_p_{param.name}"
         value = self.filter.get_param(param.name, param.default)
         label = label or param.label
-        cb = lambda s, a, n=param.name: self._set(n, a)
+        cb = bind(self._set, param.name)
 
         if param.param_type == "float":
             dpg.add_slider_float(label=label, default_value=float(value), width=SLIDER_W,
@@ -143,7 +159,7 @@ class FilterControlPanel:
                 back = {v: k for k, v in choices_labels.items()}
                 dpg.add_combo(label=label, items=list(choices_labels.values()), width=SLIDER_W,
                               default_value=choices_labels.get(value, str(value)), tag=tag, parent=parent,
-                              callback=lambda s, a, n=param.name: self._set(n, back.get(a, a)))
+                              callback=bind(lambda n, a: self._set(n, back.get(a, a)), param.name))
             else:
                 dpg.add_combo(label=label, default_value=str(value), items=param.choices or [],
                               width=SLIDER_W, callback=cb, tag=tag, parent=parent)
@@ -228,11 +244,12 @@ class ColorTransparencyPanel(FilterControlPanel):
         self._render_color_targets()
 
         # Options
-        self._section(parent, "Edges & options")
+        self._section(parent, "Edge (hard cut)")
+        self._param_widget(parent, "cut_edge", label="Cut edge (px)")
+        dpg.add_text("+ cuts deeper into the design, - keeps more around it",
+                     color=HINT, parent=parent)
+        self._param_widget(parent, "defringe", label="Clean edge color (no halo)")
         self._param_widget(parent, "contiguous", label="Contiguous (keep same color inside design)")
-        self._param_widget(parent, "defringe", label="Remove color fringe / halo")
-        self._param_widget(parent, "edge_choke")
-        self._param_widget(parent, "global_feather", label="Extra softness")
         self._param_widget(parent, "invert_mask", label="Invert (keep only these colors)")
         self._param_widget(parent, "preview_mode", label="Preview", choices_labels=self.PREVIEW_LABELS)
 
@@ -253,34 +270,31 @@ class ColorTransparencyPanel(FilterControlPanel):
                     r, g, b = [int(round(c * 255)) for c in t.color]
                     dpg.add_color_edit(default_value=(r, g, b, 255), no_alpha=True, no_inputs=True,
                                        no_label=True, width=36,
-                                       callback=lambda s, a, idx=i: self._update_target(
-                                           idx, "color", _color_to_unit(a), refresh=True))
+                                       callback=bind(lambda idx, a: self._update_target(
+                                           idx, "color", _color_to_unit(a), refresh=True), i))
                     tip("Click to change the color")
                     dpg.add_checkbox(label=_to_hex(t.color), default_value=t.enabled,
-                                     callback=lambda s, a, idx=i: self._update_target(idx, "enabled", a))
+                                     callback=bind(self._update_target, i, "enabled"))
                     tip("Enable/disable this color")
                     if t.seeds:
                         dpg.add_text(f"{len(t.seeds)} pick{'s' if len(t.seeds) > 1 else ''}", color=HINT)
                         tip("Places you clicked; used by Contiguous mode")
                     dpg.add_button(label="X", small=True,
-                                   callback=lambda s, a, idx=i: self._remove_target(idx))
+                                   callback=bind(lambda idx, a: self._remove_target(idx), i))
                     tip("Stop removing this color")
                 dpg.add_slider_float(label=f"Tolerance##{self.prefix}_{i}", default_value=t.tolerance,
                                      min_value=0.0, max_value=1.0, format="%.2f", width=SLIDER_W,
-                                     callback=lambda s, a, idx=i: self._update_target(idx, "tolerance", a))
+                                     callback=bind(self._update_target, i, "tolerance"))
                 tip("How different a color may be and still be removed.\n"
-                    "Raise it if specks or noise of the color remain.\nCtrl+click to type.")
-                dpg.add_slider_float(label=f"Softness##{self.prefix}_{i}", default_value=t.feather,
-                                     min_value=0.0, max_value=0.5, format="%.2f", width=SLIDER_W,
-                                     callback=lambda s, a, idx=i: self._update_target(idx, "feather", a))
-                tip("Soft transition band beyond the tolerance - smooths jagged edges.\nCtrl+click to type.")
+                    "Raise it if specks, noise or a light edge of the color remain.\n"
+                    "The cut stays hard: pixels are kept or fully transparent.\nCtrl+click to type.")
                 dpg.add_separator()
 
     def refresh(self) -> None:
         """Rebuild the whole panel body (e.g. after picking state or targets change)."""
         self._rebuild()
 
-    def add_color(self, color, seed=None, tolerance: float = 0.12, feather: float = 0.06) -> None:
+    def add_color(self, color, seed=None, tolerance: float = 0.12, feather: float = 0.0) -> None:
         """Add a color to remove; a seed near an existing similar color extends it instead."""
         from impresionrip.core.filters.color_transparency import rgb_to_lab
         import numpy as np
@@ -299,7 +313,7 @@ class ColorTransparencyPanel(FilterControlPanel):
         return len(self.filter.get_targets()) - 1
 
     def _quick_add(self, color) -> None:
-        self.filter.add_target(tuple(color), 0.12, 0.06)
+        self.filter.add_target(tuple(color), 0.12, 0.0)
         self.refresh()
         self._notify_modified()
 
@@ -323,15 +337,34 @@ class ColorTransparencyPanel(FilterControlPanel):
 class HalftonePanel(FilterControlPanel):
     """Specialized panel for Halftone filter."""
 
+    SOURCE_LABELS = {
+        "darkness": "Darkness (dark = big dots)",
+        "lightness": "Lightness (light = big dots)",
+        "opacity": "Opacity (screens soft/semi-transparent areas)",
+        "C": "Cyan separation", "M": "Magenta separation",
+        "Y": "Yellow separation", "K": "Black (K) separation",
+    }
+    PATTERN_LABELS = {
+        "round_dots": "Round dots", "square_dots": "Square dots", "diamond_dots": "Diamond dots",
+        "lines_h": "Lines horizontal", "lines_v": "Lines vertical",
+        "lines_d45": "Lines 45 deg", "lines_d135": "Lines 135 deg",
+        "cross_hatch": "Cross hatch", "bayer": "Bayer dither", "fm_stochastic": "Stochastic (FM)",
+    }
+    ALGO_LABELS = {"am": "AM (grid)", "fm": "FM (stochastic)", "hybrid": "Hybrid",
+                   "error_diffusion": "Error diffusion (uses FM)"}
+
     def _create_parameters(self, parent) -> None:
-        for name in ("global_angle", "global_size", "ink_limit", "anti_alias", "preserve_highlights"):
+        dpg.add_text("Output is binary: dots are solid, gaps are fully transparent.",
+                     color=HINT, parent=parent, wrap=430)
+        for name in ("dpi", "min_dot", "solid_above", "ink_limit", "global_angle", "invert"):
             self._param_widget(parent, name)
 
-        self._section(parent, "Halftone layers")
+        self._section(parent, "Screens")
         with dpg.group(horizontal=True, parent=parent):
-            dpg.add_button(label="+ Add Layer", callback=self._add_layer, small=True)
+            dpg.add_button(label="+ Add Screen", callback=self._add_layer, small=True)
+            tip("Add another screen; screens combine (ink where any screen has a dot)")
             dpg.add_button(label="CMYK Preset", callback=self._add_cmyk_preset, small=True)
-            tip("Replace layers with standard CMYK screens (K45 C15 M75 Y0, 85 LPI)")
+            tip("Four screens on the C/M/Y/K separations at 15/75/0/45 degrees")
         dpg.add_group(tag=f"{self.prefix}_layers", parent=parent)
         self._render_layers()
 
@@ -342,32 +375,46 @@ class HalftonePanel(FilterControlPanel):
         dpg.delete_item(container, children_only=True)
         layers = self.filter.get_layers()
         if not layers:
-            dpg.add_text("No layers - add one or use the CMYK preset.", color=HINT, parent=container)
+            dpg.add_text("No screens - add one or use the CMYK preset.", color=HINT, parent=container)
+        dpi = float(self.filter.get_param("dpi", 300))
         for i, layer in enumerate(layers):
-            with dpg.tree_node(label=f"Layer {i+1}: {layer.pattern.value} ({layer.channel})",
-                               default_open=len(layers) <= 2, parent=container) as node:
-                self._create_layer_controls(i, layer, node)
+            label = (f"Screen {i+1}: {self.PATTERN_LABELS.get(layer.pattern.value, layer.pattern.value)}"
+                     f" from {layer.channel}")
+            with dpg.tree_node(label=label, default_open=len(layers) <= 2, parent=container) as node:
+                self._create_layer_controls(i, layer, node, dpi)
 
-    def _create_layer_controls(self, layer_idx: int, layer: HalftoneLayer, parent) -> None:
-        upd = lambda attr: (lambda s, a, idx=layer_idx: self._update_layer(idx, attr, a))
-        dpg.add_combo(label="Pattern", default_value=layer.pattern.value, width=SLIDER_W,
-                      items=[p.value for p in HalftonePattern], callback=upd("pattern"), parent=parent)
-        dpg.add_combo(label="Algorithm", default_value=layer.algorithm.value, width=SLIDER_W,
-                      items=[a.value for a in ScreeningAlgorithm], callback=upd("algorithm"), parent=parent)
-        tip("AM = classic dots, FM = stochastic, Hybrid = both")
-        dpg.add_combo(label="Channel", default_value=layer.channel, width=SLIDER_W,
-                      items=["C", "M", "Y", "K", "W", "all"], callback=upd("channel"), parent=parent)
-        dpg.add_slider_float(label="Angle", default_value=layer.angle, min_value=0, max_value=360,
-                             width=SLIDER_W, format="%.0f deg", callback=upd("angle"), parent=parent)
-        dpg.add_slider_float(label="Size (px)", default_value=layer.size, min_value=0.5, max_value=50,
-                             width=SLIDER_W, format="%.1f", callback=upd("size"), parent=parent)
+    def _combo(self, parent, label, labels: Dict[str, str], value, on_change, help_text=""):
+        back = {v: k for k, v in labels.items()}
+        dpg.add_combo(label=label, items=list(labels.values()), width=SLIDER_W,
+                      default_value=labels.get(value, value), parent=parent,
+                      callback=lambda s, a: on_change(back.get(a, a)))
+        tip(help_text)
+
+    def _create_layer_controls(self, idx: int, layer: HalftoneLayer, parent, dpi: float) -> None:
+        upd = lambda attr: (lambda s, a: self._update_layer(idx, attr, a))
+        self._combo(parent, "Dot size from", self.SOURCE_LABELS, layer.channel,
+                    lambda v: self._update_layer(idx, "channel", v),
+                    "What decides how big the dots are. Fully transparent pixels never get dots.")
+        self._combo(parent, "Pattern", self.PATTERN_LABELS, layer.pattern.value,
+                    lambda v: self._update_layer(idx, "pattern", v))
+        self._combo(parent, "Algorithm", self.ALGO_LABELS, layer.algorithm.value,
+                    lambda v: self._update_layer(idx, "algorithm", v),
+                    "AM = dot size varies on a fixed grid (classic)\n"
+                    "FM = dot count varies, random placement\nHybrid = AM grid with slight randomness")
         dpg.add_slider_float(label="Frequency (LPI)", default_value=layer.frequency,
-                             min_value=10, max_value=300, width=SLIDER_W, format="%.0f",
+                             min_value=5, max_value=150, width=SLIDER_W, format="%.0f",
                              callback=upd("frequency"), parent=parent)
+        tip(f"Lines per inch. Lower = bigger, more visible dots.\n"
+            f"At {dpi:.0f} DPI one cell is {dpi / max(layer.frequency, 1):.1f} px.\nCtrl+click to type.")
+        dpg.add_slider_float(label="Angle", default_value=layer.angle, min_value=0, max_value=180,
+                             width=SLIDER_W, format="%.0f deg", callback=upd("angle"), parent=parent)
+        dpg.add_slider_float(label="Grain (px)", default_value=layer.size, min_value=1, max_value=20,
+                             width=SLIDER_W, format="%.1f", callback=upd("size"), parent=parent)
+        tip("Dot cluster size for Stochastic/FM and Bayer patterns (ignored by AM dots)")
         with dpg.group(horizontal=True, parent=parent):
             dpg.add_checkbox(label="Enabled", default_value=layer.enabled, callback=upd("enabled"))
-            dpg.add_button(label="Remove Layer", small=True,
-                           callback=lambda s, a, idx=layer_idx: self._remove_layer(idx))
+            dpg.add_button(label="Remove Screen", small=True,
+                           callback=lambda: self._remove_layer(idx))
 
     def _add_layer(self, sender=None, app_data=None) -> None:
         self.filter.add_layer(HalftoneLayer())
@@ -379,7 +426,7 @@ class HalftonePanel(FilterControlPanel):
         for channel, angle in [("K", 45), ("C", 15), ("M", 75), ("Y", 0)]:
             self.filter.add_layer(HalftoneLayer(pattern=HalftonePattern.ROUND_DOTS,
                                                 algorithm=ScreeningAlgorithm.AM,
-                                                angle=angle, size=4, frequency=85, channel=channel))
+                                                angle=angle, frequency=45, channel=channel))
         self._render_layers()
         self._notify_modified()
 
@@ -399,7 +446,7 @@ class HalftonePanel(FilterControlPanel):
         setattr(layers[index], attr, value)
         self.filter._update_layers_json()
         if attr in ("pattern", "channel"):
-            self._render_layers()  # header label shows these
+            self._render_layers()  # header label shows these (combos, not sliders mid-drag)
         self._notify_modified()
 
 

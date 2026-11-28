@@ -9,6 +9,7 @@ import io
 
 from .image_model import ImageModel
 from impresionrip.utils.image_utils import array_to_pil, ImageArray
+from .output import enforce_binary_alpha
 
 
 def export_png(image: ImageArray, path: str, 
@@ -19,6 +20,7 @@ def export_png(image: ImageArray, path: str,
         if image.ndim == 3 and image.shape[2] > 4:
             # PNG holds RGBA only; extra ink channels (W1/W2...) go to separations
             image = image[:, :, :4]
+        image = enforce_binary_alpha(image)  # never write partial transparency
         img = array_to_pil(image)
         if bit_depth == 16:
             # Convert to 16-bit
@@ -33,7 +35,7 @@ def export_png(image: ImageArray, path: str,
 def export_png_bytes(image: ImageArray, 
                      dpi: Tuple[int, int] = (300, 300)) -> bytes:
     """Export image as PNG bytes."""
-    img = array_to_pil(image)
+    img = array_to_pil(enforce_binary_alpha(image))
     buffer = io.BytesIO()
     img.save(buffer, format="PNG", dpi=dpi, compress_level=6)
     return buffer.getvalue()

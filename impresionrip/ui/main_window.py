@@ -254,9 +254,62 @@ class MainWindow:
                            callback=lambda: self._set_all_panels_open(True))
         dpg.add_text("Filters run top to bottom. Hover any control for help.",
                      color=(150, 150, 150))
+        self._create_output_controls()
         dpg.add_separator()
         dpg.add_child_window(tag=self.filter_list_tag, height=-1, border=False)
         self._refresh_filter_panels()
+
+    # ------------------------------------------------------------------ output (PNG) settings
+    OUTPUT_MODE_LABELS = {
+        "shade": "Turn into shades (blend with garment)",
+        "threshold": "Cut (keep or drop, color unchanged)",
+    }
+
+    def _create_output_controls(self) -> None:
+        """Final stage settings: no pixel may be partially transparent."""
+        out = self.model.output
+        with dpg.collapsing_header(label="Output: no partial transparency", default_open=True,
+                                   tag="output_header"):
+            dpg.add_text("Every pixel is fully transparent or fully opaque.",
+                         color=(150, 150, 150))
+            back = {v: k for k, v in self.OUTPUT_MODE_LABELS.items()}
+            dpg.add_combo(label="Semi-transparent", tag="output_mode", width=-150,
+                          items=list(self.OUTPUT_MODE_LABELS.values()),
+                          default_value=self.OUTPUT_MODE_LABELS[out.mode],
+                          callback=lambda s, a: self._set_output("mode", back.get(a, "shade")))
+            self._tip("Shades: a soft edge or shadow becomes opaque, colored as it would look on "
+                      "the garment.\nCut: it is either kept with its color, or removed.")
+            dpg.add_slider_float(label="Min opacity %", tag="output_min", width=-150,
+                                 default_value=out.min_opacity * 100, min_value=0.0, max_value=100.0,
+                                 format="%.0f", callback=lambda s, a: self._set_output("min_opacity", a / 100.0))
+            self._tip("Pixels less opaque than this become fully transparent.\nCtrl+click to type.")
+            g = out.garment_color
+            dpg.add_color_edit(label="Garment color", tag="output_garment", no_alpha=True,
+                               default_value=(int(g[0] * 255), int(g[1] * 255), int(g[2] * 255), 255),
+                               callback=lambda s, a: self._set_output("garment_color", a))
+            self._tip("Shirt color the shades are blended with (Turn into shades mode).")
+
+    @staticmethod
+    def _tip(text: str) -> None:
+        with dpg.tooltip(dpg.last_item()):
+            dpg.add_text(text, wrap=320)
+
+    def _set_output(self, field: str, value: Any) -> None:
+        if field == "garment_color":
+            vals = [float(c) for c in value[:3]]
+            if any(v > 1.0 for v in vals):
+                vals = [v / 255.0 for v in vals]
+            value = tuple(vals)
+        setattr(self.model.output, field, value)
+        self._mark_dirty()
+
+    def _sync_output_controls(self) -> None:
+        """Push model.output values into the widgets (after opening a project)."""
+        out = self.model.output
+        if dpg.does_item_exist("output_mode"):
+            dpg.set_value("output_mode", self.OUTPUT_MODE_LABELS[out.mode])
+            dpg.set_value("output_min", out.min_opacity * 100)
+            dpg.set_value("output_garment", [c * 255 for c in out.garment_color] + [255])
 
     def _set_all_panels_open(self, open_: bool) -> None:
         for i in range(len(self.filter_panels)):
@@ -340,7 +393,7 @@ class MainWindow:
         """Model changed: schedule work for the main loop (avoids work on callback threads)."""
         if event in ("processed_changed", "preview_changed"):
             return  # produced by our own reprocess in tick()
-        if event in ("filter_added", "filter_removed", "filter_moved", "cleared"):
+        if event in ("filter_added", "filter_removed", "filter_moved", "cleared", "image_changed"):
             self._needs_panel_rebuild = True
         self._needs_refresh = True
         self._last_change = time.monotonic()
@@ -475,7 +528,7 @@ class MainWindow:
             return
         color = detect_background_color(self.model.original)
         panel.filter.set_param("contiguous", True)
-        panel.filter.add_target(color, 0.12, 0.06)
+        panel.filter.add_target(color, 0.12, 0.0)
         panel.refresh()
         self._on_filter_param_change(index, FILTER_MODIFIED, None)
         r, g, b = color
@@ -566,6 +619,7 @@ class MainWindow:
             if project and project.apply_to_model(self.model):
                 self.project = project
                 self.project_path = path
+                self._sync_output_controls()
                 self._mark_dirty(rebuild_panels=True)
                 self._update_status(f"Loaded project: {Path(path).name}")
             else:

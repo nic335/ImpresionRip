@@ -33,12 +33,17 @@ def save_image(image: ImageArray, path: str, dpi: Tuple[int, int] = (300, 300)) 
 
 
 def array_to_pil(image: ImageArray) -> Image.Image:
-    """Convert numpy array to PIL Image."""
+    """Convert numpy array to an RGBA PIL Image.
+
+    Extra ink channels beyond RGBA (e.g. W1/W2 from the White Ink filter) can't be
+    stored in a normal image, so only the first 4 channels are used.
+    """
+    image = ensure_rgba(image[:, :, :4] if image.ndim == 3 and image.shape[2] > 4 else image)
     if image.dtype != np.uint8:
-        img_arr = np.clip(image * 255, 0, 255).astype(np.uint8)
+        img_arr = np.clip(image * 255, 0, 255).round().astype(np.uint8)
     else:
         img_arr = image
-    return Image.fromarray(img_arr, mode="RGBA")
+    return Image.fromarray(np.ascontiguousarray(img_arr), mode="RGBA")
 
 
 def pil_to_array(img: Image.Image) -> ImageArray:
@@ -63,11 +68,21 @@ def base64_to_image(data: str) -> ImageArray:
 
 def resize_image(image: ImageArray, width: int, height: int, 
                  method: str = "lanczos") -> ImageArray:
-    """Resize image to target dimensions."""
-    pil_img = array_to_pil(image)
-    resample_method = getattr(Image, method.upper(), Image.LANCZOS)
-    resized = pil_img.resize((width, height), resample=resample_method)
-    return pil_to_array(resized)
+    """Resize image to target dimensions.
+
+    Works for any number of channels (RGBA plus extra ink channels such as W1/W2)
+    and keeps float precision: each channel is resized as a 32-bit float image.
+    """
+    resample_method = getattr(Image.Resampling, method.upper(), Image.Resampling.LANCZOS)
+    img = normalize_image(image)
+    if img.ndim == 2:
+        img = img[:, :, None]
+    channels = [
+        np.asarray(Image.fromarray(np.ascontiguousarray(img[:, :, c], dtype=np.float32))
+                   .resize((width, height), resample=resample_method), dtype=np.float32)
+        for c in range(img.shape[2])
+    ]
+    return np.clip(np.stack(channels, axis=2), 0.0, 1.0)
 
 
 def downsample_for_preview(image: ImageArray, max_dim: int = 1024) -> ImageArray:

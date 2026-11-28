@@ -1,429 +1,462 @@
-"""Filter control panels for Dear PyGui."""
+"""Filter control panels for Dear PyGui.
+
+Every panel talks to a *host* (the main window) through a small interface:
+
+    host.on_param_change(index, name, value)   # name=None -> "filter changed, reprocess"
+    host.on_enable_change(index, enabled)
+    host.on_remove(index)
+    host.on_move(index, delta)                 # reorder (-1 = up, +1 = down)
+    host.toggle_picking(index)                 # color pick mode for transparency
+    host.is_picking(index) -> bool
+    host.auto_background(index)
+    host.filter_count() -> int
+"""
 
 from __future__ import annotations
 import dearpygui.dearpygui as dpg
-from typing import Dict, Any, Callable, Optional, List
-from dataclasses import dataclass
+from typing import Dict, Any, Optional
 
-from impresionrip.core.filters import (Filter, ColorTransparencyFilter, HalftoneFilter, 
-                          WhiteInkFilter, SharpeningFilter, NoiseReductionFilter,
-                          InkLimitingFilter, LinearizationFilter,
-                          HalftonePattern, ScreeningAlgorithm, HalftoneLayer)
+from impresionrip.core.filters import (Filter, ColorTransparencyFilter, HalftoneFilter,
+                          WhiteInkFilter, HalftonePattern, ScreeningAlgorithm, HalftoneLayer)
 
 
-@dataclass
-class FilterUIState:
-    """UI state for a filter panel."""
-    expanded: bool = True
-    filter_index: int = -1
+# Sentinel param name: "the filter was modified directly, please reprocess"
+FILTER_MODIFIED = None
+
+# Negative width = fill the row but leave this many pixels for the label on the right
+SLIDER_W = -150
+HINT = (150, 150, 150)
+ACCENT = (110, 190, 255)
+
+
+def _color_to_unit(color) -> tuple:
+    """DPG color widgets may report 0-255 or 0-1 values; normalize to 0-1."""
+    vals = [float(c) for c in color[:3]]
+    if any(v > 1.0 for v in vals):
+        vals = [v / 255.0 for v in vals]
+    return tuple(vals)
+
+
+def _to_hex(color) -> str:
+    return "#" + "".join(f"{int(round(max(0, min(1, c)) * 255)):02X}" for c in color[:3])
+
+
+def tip(text: str, item=None) -> None:
+    """Attach a hover tooltip to an item (default: the last added item)."""
+    if not text:
+        return
+    with dpg.tooltip(item if item is not None else dpg.last_item()):
+        dpg.add_text(text, wrap=320)
 
 
 class FilterControlPanel:
     """Base class for filter control panels."""
-    
-    def __init__(self, filter_obj: Filter, index: int, 
-                 on_param_change: Callable[[int, str, Any], None],
-                 on_enable_change: Callable[[int, bool], None],
-                 on_remove: Callable[[int], None]):
+
+    def __init__(self, filter_obj: Filter, index: int, host):
         self.filter = filter_obj
         self.index = index
-        self.on_param_change = on_param_change
-        self.on_enable_change = on_enable_change
-        self.on_remove = on_remove
-        self.state = FilterUIState(filter_index=index)
-        self.widget_tags: Dict[str, int] = {}
-    
-    def create_ui(self, parent: int) -> int:
+        self.host = host
+        self.widget_tags: Dict[str, str] = {}
+
+    # ---- helpers -------------------------------------------------------------
+    @property
+    def prefix(self) -> str:
+        return f"filter_{self.index}"
+
+    def _set(self, name: str, value: Any) -> None:
+        self.host.on_param_change(self.index, name, value)
+
+    def _notify_modified(self) -> None:
+        """Tell the host the filter changed outside of set_param."""
+        self.host.on_param_change(self.index, FILTER_MODIFIED, None)
+
+    def _desc(self, name: str) -> str:
+        p = next((p for p in self.filter.PARAMETERS if p.name == name), None)
+        return p.description if p else ""
+
+    def _param_def(self, name: str):
+        return next((p for p in self.filter.PARAMETERS if p.name == name), None)
+
+    # ---- layout --------------------------------------------------------------
+    def create_ui(self, parent) -> int:
         """Create the filter panel UI."""
-        with dpg.collapsing_header(label=self.filter.DISPLAY_NAME, 
-                                   default_open=self.state.expanded,
-                                   tag=f"filter_{self.index}_header",
-                                   parent=parent) as header:
-            # Enable checkbox
-            dpg.add_checkbox(label="Enabled", default_value=self.filter.enabled,
-                           callback=self._on_enable_change,
-                           tag=f"filter_{self.index}_enabled",
-                           parent=header)
-            
-            # Remove button
-            dpg.add_button(label="Remove", callback=self._on_remove,
-                          tag=f"filter_{self.index}_remove",
-                          parent=header, small=True)
-            
-            # Reset button
-            dpg.add_button(label="Reset", callback=self._on_reset,
-                          tag=f"filter_{self.index}_reset",
-                          parent=header, small=True)
-            
-            # Parameters
-            self._create_parameters(header)
-        
+        title = f"{self.index + 1}. {self.filter.DISPLAY_NAME}"
+        if not self.filter.enabled:
+            title += "  (off)"
+        with dpg.collapsing_header(label=title, default_open=True,
+                                   tag=f"{self.prefix}_header", parent=parent) as header:
+            tip(self.filter.DESCRIPTION, header)
+            with dpg.group(horizontal=True):
+                dpg.add_checkbox(label="On", default_value=self.filter.enabled,
+                                 callback=lambda s, a: self.host.on_enable_change(self.index, a),
+                                 tag=f"{self.prefix}_enabled")
+                tip("Turn this filter on/off without losing its settings")
+                dpg.add_spacer(width=6)
+                dpg.add_button(label=" Up ", small=True, enabled=self.index > 0,
+                               callback=lambda: self.host.on_move(self.index, -1))
+                tip("Move up (filters run top to bottom)")
+                dpg.add_button(label="Down", small=True,
+                               enabled=self.index < self.host.filter_count() - 1,
+                               callback=lambda: self.host.on_move(self.index, +1))
+                tip("Move down (filters run top to bottom)")
+                dpg.add_button(label="Reset", small=True, callback=self._on_reset,
+                               tag=f"{self.prefix}_reset")
+                tip("Restore this filter's default settings")
+                dpg.add_button(label="Remove", small=True, tag=f"{self.prefix}_remove",
+                               callback=lambda: self.host.on_remove(self.index))
+                tip("Delete this filter (Ctrl+Z brings it back)")
+            dpg.add_group(tag=f"{self.prefix}_params")
+            self._create_parameters(f"{self.prefix}_params")
+            dpg.add_spacer(height=6)
         return header
-    
-    def _create_parameters(self, parent: int) -> None:
+
+    def _create_parameters(self, parent) -> None:
         """Create parameter widgets based on filter PARAMETERS."""
         for param in self.filter.PARAMETERS:
-            self._create_param_widget(parent, param)
-    
-    def _create_param_widget(self, parent: int, param) -> None:
-        """Create a single parameter widget."""
-        tag = f"filter_{self.index}_{param.name}"
+            self._param_widget(parent, param.name)
+
+    def _param_widget(self, parent, name: str, label: Optional[str] = None,
+                      choices_labels: Optional[Dict[str, str]] = None) -> None:
+        """Generic widget for one declared parameter (with tooltip)."""
+        param = self._param_def(name)
+        if param is None:
+            return
+        tag = f"{self.prefix}_{param.name}"
         value = self.filter.get_param(param.name, param.default)
-        
+        label = label or param.label
+        cb = lambda s, a, n=param.name: self._set(n, a)
+
         if param.param_type == "float":
-            dpg.add_slider_float(label=param.label, default_value=value,
-                               min_value=param.min_value or 0.0,
-                               max_value=param.max_value or 1.0,
-                               format="%.3f",
-                               callback=self._make_param_callback(param.name),
-                               tag=tag, parent=parent)
+            dpg.add_slider_float(label=label, default_value=float(value), width=SLIDER_W,
+                                 min_value=param.min_value if param.min_value is not None else 0.0,
+                                 max_value=param.max_value if param.max_value is not None else 1.0,
+                                 format="%.2f", callback=cb, tag=tag, parent=parent)
         elif param.param_type == "int":
-            dpg.add_slider_int(label=param.label, default_value=value,
-                             min_value=int(param.min_value or 0),
-                             max_value=int(param.max_value or 100),
-                             callback=self._make_param_callback(param.name),
-                             tag=tag, parent=parent)
+            dpg.add_slider_int(label=label, default_value=int(value), width=SLIDER_W,
+                               min_value=int(param.min_value or 0),
+                               max_value=int(param.max_value if param.max_value is not None else 100),
+                               callback=cb, tag=tag, parent=parent)
         elif param.param_type == "bool":
-            dpg.add_checkbox(label=param.label, default_value=value,
-                           callback=self._make_param_callback(param.name),
-                           tag=tag, parent=parent)
+            dpg.add_checkbox(label=label, default_value=bool(value), callback=cb, tag=tag, parent=parent)
         elif param.param_type == "choice":
-            dpg.add_combo(label=param.label, default_value=value,
-                        items=param.choices or [],
-                        callback=self._make_param_callback(param.name),
-                        tag=tag, parent=parent)
+            if choices_labels:
+                back = {v: k for k, v in choices_labels.items()}
+                dpg.add_combo(label=label, items=list(choices_labels.values()), width=SLIDER_W,
+                              default_value=choices_labels.get(value, str(value)), tag=tag, parent=parent,
+                              callback=lambda s, a, n=param.name: self._set(n, back.get(a, a)))
+            else:
+                dpg.add_combo(label=label, default_value=str(value), items=param.choices or [],
+                              width=SLIDER_W, callback=cb, tag=tag, parent=parent)
         elif param.param_type == "color":
-            dpg.add_color_edit(label=param.label, default_value=value,
-                             callback=self._make_param_callback(param.name),
-                             tag=tag, parent=parent, alpha_bar=True)
+            dpg.add_color_edit(label=label, default_value=value, callback=cb, tag=tag,
+                               parent=parent, alpha_bar=True)
         elif param.param_type == "curve":
-            # Simplified - would need custom curve editor
-            dpg.add_text(f"{param.label}: Curve editor (TBD)", parent=parent)
-        elif param.param_type == "json":
-            # Hidden/internal parameter
-            pass
-        
+            dpg.add_text(f"{label}: curve editor not available yet", parent=parent, color=HINT)
+            return
+        else:
+            return  # json / internal parameters are not shown
+
+        desc = param.description
+        if param.param_type in ("float", "int"):
+            desc = (desc + "\n" if desc else "") + "Ctrl+click to type an exact value."
+        tip(desc)
         self.widget_tags[param.name] = tag
-    
-    def _make_param_callback(self, param_name: str) -> Callable:
-        def callback(sender, app_data):
-            self.on_param_change(self.index, param_name, app_data)
-        return callback
-    
-    def _on_enable_change(self, sender, app_data) -> None:
-        self.on_enable_change(self.index, app_data)
-    
-    def _on_remove(self, sender, app_data) -> None:
-        self.on_remove(self.index)
-    
-    def _on_reset(self, sender, app_data) -> None:
-        self.filter.reset_to_defaults()
-        self._update_widgets()
-    
-    def _update_widgets(self) -> None:
-        """Update widget values from filter params."""
-        for param in self.filter.PARAMETERS:
-            if param.name in self.widget_tags:
-                tag = self.widget_tags[param.name]
-                value = self.filter.get_param(param.name, param.default)
-                try:
-                    dpg.set_value(tag, value)
-                except:
-                    pass
-    
+
+    def _section(self, parent, text: str) -> None:
+        dpg.add_spacer(height=4, parent=parent)
+        dpg.add_text(text, color=ACCENT, parent=parent)
+
+    # ---- actions -------------------------------------------------------------
+    def _on_reset(self, sender=None, app_data=None) -> None:
+        # Re-run __init__ so filters that keep extra state (targets, layers) reset too
+        enabled = self.filter.enabled
+        self.filter.__init__()
+        self.filter.enabled = enabled
+        self._rebuild()
+        self._notify_modified()
+
+    def _rebuild(self) -> None:
+        """Recreate the parameter widgets from the filter's current values."""
+        params_tag = f"{self.prefix}_params"
+        if dpg.does_item_exist(params_tag):
+            dpg.delete_item(params_tag, children_only=True)
+            self.widget_tags.clear()
+            self._create_parameters(params_tag)
+
     def update_filter(self, filter_obj: Filter) -> None:
-        """Update with new filter instance."""
         self.filter = filter_obj
-        self._update_widgets()
+        self._rebuild()
 
 
 class ColorTransparencyPanel(FilterControlPanel):
     """Specialized panel for Color Transparency filter."""
-    
-    def _create_parameters(self, parent: int) -> None:
-        # Custom UI for color targets
-        with dpg.group(parent=parent, tag=f"filter_{self.index}_ct_group"):
-            # Preview mode
-            dpg.add_combo(label="Preview", 
-                         items=["Result", "Alpha Mask", "Original"],
-                         default_value=self.filter.get_param("preview_mode", "result").capitalize(),
-                         callback=lambda s, a: self.on_param_change(self.index, "preview_mode", a.lower()),
-                         parent=parent)
-            
-            dpg.add_checkbox(label="Invert Mask",
-                           default_value=self.filter.get_param("invert_mask", False),
-                           callback=lambda s, a: self.on_param_change(self.index, "invert_mask", a),
-                           parent=parent)
-            
-            dpg.add_slider_float(label="Global Feather",
-                               default_value=self.filter.get_param("global_feather", 0.0),
-                               min_value=0.0, max_value=0.5,
-                               callback=lambda s, a: self.on_param_change(self.index, "global_feather", a),
-                               parent=parent)
-            
-            dpg.add_separator(parent=parent)
-            
-            # Color targets list
-            dpg.add_text("Target Colors:", parent=parent)
-            
-            with dpg.group(horizontal=True, parent=parent):
-                dpg.add_button(label="+ Add Color", callback=self._add_color_target,
-                              small=True, parent=parent)
-                dpg.add_button(label="Eyedropper", callback=self._activate_eyedropper,
-                              small=True, parent=parent)
-            
-            # Color target entries
-            self._render_color_targets(parent)
-    
-    def _render_color_targets(self, parent: int) -> None:
-        """Render list of color targets."""
-        # Clear existing
-        if dpg.does_item_exist(f"filter_{self.index}_targets"):
-            dpg.delete_item(f"filter_{self.index}_targets", children_only=True)
-        
-        with dpg.group(tag=f"filter_{self.index}_targets", parent=parent):
-            for i, target in enumerate(self.filter.get_targets()):
-                with dpg.group(horizontal=True, parent=f"filter_{self.index}_targets"):
-                    # Color swatch
-                    r, g, b = [int(c * 255) for c in target.color]
-                    dpg.add_color_button(tag=f"filter_{self.index}_color_{i}",
-                                       default_value=(r, g, b, 255),
-                                       no_picker=True, width=30, height=20)
-                    
-                    # Tolerance
-                    dpg.add_slider_float(label=f"Tol {i}", default_value=target.tolerance,
-                                       min_value=0.0, max_value=1.0, width=100,
-                                       callback=lambda s, a, idx=i: self._update_target(idx, "tolerance", a))
-                    
-                    # Feather
-                    dpg.add_slider_float(label=f"Feather {i}", default_value=target.feather,
-                                       min_value=0.0, max_value=0.5, width=100,
-                                       callback=lambda s, a, idx=i: self._update_target(idx, "feather", a))
-                    
-                    # Enabled
-                    dpg.add_checkbox(label="", default_value=target.enabled,
-                                   callback=lambda s, a, idx=i: self._update_target(idx, "enabled", a))
-                    
-                    # Remove
-                    dpg.add_button(label="X", callback=lambda s, a, idx=i: self._remove_target(idx),
-                                 small=True)
-    
-    def _add_color_target(self, sender, app_data) -> None:
-        # Add a default color (red)
-        self.filter.add_target((1.0, 0.0, 0.0), 0.1, 0.0)
-        self._render_color_targets(dpg.get_item_parent(f"filter_{self.index}_targets"))
-    
+
+    PREVIEW_LABELS = {"result": "Result", "mask": "Mask (white = kept)", "original": "Original"}
+
+    def _create_parameters(self, parent) -> None:
+        picking = self.host.is_picking(self.index)
+
+        # Quick actions
+        with dpg.group(horizontal=True, parent=parent):
+            dpg.add_button(label="Stop picking" if picking else "Pick color from image",
+                           tag=f"{self.prefix}_pick", callback=lambda: self.host.toggle_picking(self.index))
+            tip("Then click colors on either image view to remove them.\n"
+                "Each click adds a color; click a removed area again to extend it.\n"
+                "Right-click or Esc to stop.")
+            dpg.add_button(label="Auto background", callback=lambda: self.host.auto_background(self.index))
+            tip("Detects the background color from the image border and removes it\n"
+                "(contiguous, so the same color inside the design is kept).")
+        with dpg.group(horizontal=True, parent=parent):
+            dpg.add_button(label="Remove white", small=True,
+                           callback=lambda: self._quick_add((1.0, 1.0, 1.0)))
+            dpg.add_button(label="Remove black", small=True,
+                           callback=lambda: self._quick_add((0.0, 0.0, 0.0)))
+            dpg.add_button(label="+ Custom color", small=True,
+                           callback=lambda: self._quick_add((0.0, 1.0, 0.0)))
+            tip("Adds a color you can set with the swatch below")
+        if picking:
+            dpg.add_text("Picking: click a color in the Original or Processed view",
+                         color=(255, 200, 100), parent=parent)
+
+        # Color list
+        targets = self.filter.get_targets()
+        with dpg.group(horizontal=True, parent=parent):
+            dpg.add_text(f"Colors to remove ({len(targets)})", color=ACCENT)
+            if targets:
+                dpg.add_button(label="Clear all", small=True, callback=self._clear_targets)
+        dpg.add_group(tag=f"{self.prefix}_targets", parent=parent)
+        self._render_color_targets()
+
+        # Options
+        self._section(parent, "Edges & options")
+        self._param_widget(parent, "contiguous", label="Contiguous (keep same color inside design)")
+        self._param_widget(parent, "defringe", label="Remove color fringe / halo")
+        self._param_widget(parent, "edge_choke")
+        self._param_widget(parent, "global_feather", label="Extra softness")
+        self._param_widget(parent, "invert_mask", label="Invert (keep only these colors)")
+        self._param_widget(parent, "preview_mode", label="Preview", choices_labels=self.PREVIEW_LABELS)
+
+    def _render_color_targets(self) -> None:
+        container = f"{self.prefix}_targets"
+        if not dpg.does_item_exist(container):
+            return
+        dpg.delete_item(container, children_only=True)
+
+        targets = self.filter.get_targets()
+        if not targets:
+            dpg.add_text("No colors yet - use 'Pick color from image' or a quick button.",
+                         parent=container, color=HINT, wrap=420)
+            return
+        for i, t in enumerate(targets):
+            with dpg.group(parent=container):
+                with dpg.group(horizontal=True):
+                    r, g, b = [int(round(c * 255)) for c in t.color]
+                    dpg.add_color_edit(default_value=(r, g, b, 255), no_alpha=True, no_inputs=True,
+                                       no_label=True, width=36,
+                                       callback=lambda s, a, idx=i: self._update_target(
+                                           idx, "color", _color_to_unit(a), refresh=True))
+                    tip("Click to change the color")
+                    dpg.add_checkbox(label=_to_hex(t.color), default_value=t.enabled,
+                                     callback=lambda s, a, idx=i: self._update_target(idx, "enabled", a))
+                    tip("Enable/disable this color")
+                    if t.seeds:
+                        dpg.add_text(f"{len(t.seeds)} pick{'s' if len(t.seeds) > 1 else ''}", color=HINT)
+                        tip("Places you clicked; used by Contiguous mode")
+                    dpg.add_button(label="X", small=True,
+                                   callback=lambda s, a, idx=i: self._remove_target(idx))
+                    tip("Stop removing this color")
+                dpg.add_slider_float(label=f"Tolerance##{self.prefix}_{i}", default_value=t.tolerance,
+                                     min_value=0.0, max_value=1.0, format="%.2f", width=SLIDER_W,
+                                     callback=lambda s, a, idx=i: self._update_target(idx, "tolerance", a))
+                tip("How different a color may be and still be removed.\n"
+                    "Raise it if specks or noise of the color remain.\nCtrl+click to type.")
+                dpg.add_slider_float(label=f"Softness##{self.prefix}_{i}", default_value=t.feather,
+                                     min_value=0.0, max_value=0.5, format="%.2f", width=SLIDER_W,
+                                     callback=lambda s, a, idx=i: self._update_target(idx, "feather", a))
+                tip("Soft transition band beyond the tolerance - smooths jagged edges.\nCtrl+click to type.")
+                dpg.add_separator()
+
+    def refresh(self) -> None:
+        """Rebuild the whole panel body (e.g. after picking state or targets change)."""
+        self._rebuild()
+
+    def add_color(self, color, seed=None, tolerance: float = 0.12, feather: float = 0.06) -> None:
+        """Add a color to remove; a seed near an existing similar color extends it instead."""
+        from impresionrip.core.filters.color_transparency import rgb_to_lab
+        import numpy as np
+        lab = rgb_to_lab(np.array(color[:3], dtype=np.float32))
+        for i, t in enumerate(self.filter.get_targets()):
+            d = float(np.linalg.norm(rgb_to_lab(np.array(t.color, dtype=np.float32)) - lab))
+            if d <= max(t.tolerance * 100.0, 3.0):
+                if seed is not None:
+                    self.filter.update_target(i, seeds=list(t.seeds) + [tuple(seed)])
+                self.refresh()
+                self._notify_modified()
+                return i
+        self.filter.add_target(tuple(color[:3]), tolerance, feather, seed=seed)
+        self.refresh()
+        self._notify_modified()
+        return len(self.filter.get_targets()) - 1
+
+    def _quick_add(self, color) -> None:
+        self.filter.add_target(tuple(color), 0.12, 0.06)
+        self.refresh()
+        self._notify_modified()
+
+    def _clear_targets(self) -> None:
+        self.filter.clear_targets()
+        self.refresh()
+        self._notify_modified()
+
     def _remove_target(self, index: int) -> None:
         self.filter.remove_target(index)
-        self._render_color_targets(dpg.get_item_parent(f"filter_{self.index}_targets"))
-    
-    def _update_target(self, index: int, attr: str, value: Any) -> None:
+        self.refresh()
+        self._notify_modified()
+
+    def _update_target(self, index: int, attr: str, value: Any, refresh: bool = False) -> None:
         self.filter.update_target(index, **{attr: value})
-    
-    def _activate_eyedropper(self, sender, app_data) -> None:
-        # Signal to main window to activate eyedropper
-        pass
+        if refresh:
+            self.refresh()
+        self._notify_modified()
 
 
 class HalftonePanel(FilterControlPanel):
     """Specialized panel for Halftone filter."""
-    
-    def _create_parameters(self, parent: int) -> None:
-        # Global controls
-        with dpg.group(parent=parent):
-            dpg.add_slider_float(label="Global Angle", default_value=self.filter.get_param("global_angle", 45),
-                               min_value=0, max_value=360,
-                               callback=lambda s, a: self.on_param_change(self.index, "global_angle", a),
-                               parent=parent)
-            dpg.add_slider_float(label="Global Size", default_value=self.filter.get_param("global_size", 4),
-                               min_value=0.5, max_value=50,
-                               callback=lambda s, a: self.on_param_change(self.index, "global_size", a),
-                               parent=parent)
-            dpg.add_slider_float(label="Ink Limit %", default_value=self.filter.get_param("ink_limit", 100),
-                               min_value=0, max_value=100,
-                               callback=lambda s, a: self.on_param_change(self.index, "ink_limit", a),
-                               parent=parent)
-            dpg.add_checkbox(label="Anti-aliasing", default_value=self.filter.get_param("anti_alias", True),
-                           callback=lambda s, a: self.on_param_change(self.index, "anti_alias", a),
-                           parent=parent)
-            dpg.add_checkbox(label="Preserve Highlights", default_value=self.filter.get_param("preserve_highlights", True),
-                           callback=lambda s, a: self.on_param_change(self.index, "preserve_highlights", a),
-                           parent=parent)
-        
-        dpg.add_separator(parent=parent)
-        
-        # Layers
-        dpg.add_text("Halftone Layers:", parent=parent)
-        
+
+    def _create_parameters(self, parent) -> None:
+        for name in ("global_angle", "global_size", "ink_limit", "anti_alias", "preserve_highlights"):
+            self._param_widget(parent, name)
+
+        self._section(parent, "Halftone layers")
         with dpg.group(horizontal=True, parent=parent):
-            dpg.add_button(label="+ Add Layer", callback=self._add_layer, small=True, parent=parent)
-            dpg.add_button(label="CMYK Preset", callback=self._add_cmyk_preset, small=True, parent=parent)
-        
-        # Layer list
-        self._render_layers(parent)
-    
-    def _render_layers(self, parent: int) -> None:
-        if dpg.does_item_exist(f"filter_{self.index}_layers"):
-            dpg.delete_item(f"filter_{self.index}_layers", children_only=True)
-        
-        with dpg.group(tag=f"filter_{self.index}_layers", parent=parent):
-            for i, layer in enumerate(self.filter.get_layers()):
-                with dpg.collapsing_header(label=f"Layer {i+1}: {layer.pattern.value} ({layer.channel})",
-                                         default_open=True, parent=f"filter_{self.index}_layers"):
-                    self._create_layer_controls(i, layer, f"filter_{self.index}_layers")
-    
-    def _create_layer_controls(self, layer_idx: int, layer: HalftoneLayer, parent: int) -> None:
-        # Pattern
-        patterns = [p.value for p in HalftonePattern]
-        dpg.add_combo(label="Pattern", default_value=layer.pattern.value,
-                     items=patterns,
-                     callback=lambda s, a, idx=layer_idx: self._update_layer(idx, "pattern", a),
-                     parent=parent)
-        
-        # Algorithm
-        algorithms = [a.value for a in ScreeningAlgorithm]
-        dpg.add_combo(label="Algorithm", default_value=layer.algorithm.value,
-                     items=algorithms,
-                     callback=lambda s, a, idx=layer_idx: self._update_layer(idx, "algorithm", a),
-                     parent=parent)
-        
-        # Channel
-        channels = ["C", "M", "Y", "K", "W", "all"]
-        dpg.add_combo(label="Channel", default_value=layer.channel,
-                     items=channels,
-                     callback=lambda s, a, idx=layer_idx: self._update_layer(idx, "channel", a),
-                     parent=parent)
-        
-        # Angle
-        dpg.add_slider_float(label="Angle", default_value=layer.angle,
-                           min_value=0, max_value=360,
-                           callback=lambda s, a, idx=layer_idx: self._update_layer(idx, "angle", a),
-                           parent=parent)
-        
-        # Size
-        dpg.add_slider_float(label="Size (px)", default_value=layer.size,
-                           min_value=0.5, max_value=50,
-                           callback=lambda s, a, idx=layer_idx: self._update_layer(idx, "size", a),
-                           parent=parent)
-        
-        # Frequency
+            dpg.add_button(label="+ Add Layer", callback=self._add_layer, small=True)
+            dpg.add_button(label="CMYK Preset", callback=self._add_cmyk_preset, small=True)
+            tip("Replace layers with standard CMYK screens (K45 C15 M75 Y0, 85 LPI)")
+        dpg.add_group(tag=f"{self.prefix}_layers", parent=parent)
+        self._render_layers()
+
+    def _render_layers(self) -> None:
+        container = f"{self.prefix}_layers"
+        if not dpg.does_item_exist(container):
+            return
+        dpg.delete_item(container, children_only=True)
+        layers = self.filter.get_layers()
+        if not layers:
+            dpg.add_text("No layers - add one or use the CMYK preset.", color=HINT, parent=container)
+        for i, layer in enumerate(layers):
+            with dpg.tree_node(label=f"Layer {i+1}: {layer.pattern.value} ({layer.channel})",
+                               default_open=len(layers) <= 2, parent=container) as node:
+                self._create_layer_controls(i, layer, node)
+
+    def _create_layer_controls(self, layer_idx: int, layer: HalftoneLayer, parent) -> None:
+        upd = lambda attr: (lambda s, a, idx=layer_idx: self._update_layer(idx, attr, a))
+        dpg.add_combo(label="Pattern", default_value=layer.pattern.value, width=SLIDER_W,
+                      items=[p.value for p in HalftonePattern], callback=upd("pattern"), parent=parent)
+        dpg.add_combo(label="Algorithm", default_value=layer.algorithm.value, width=SLIDER_W,
+                      items=[a.value for a in ScreeningAlgorithm], callback=upd("algorithm"), parent=parent)
+        tip("AM = classic dots, FM = stochastic, Hybrid = both")
+        dpg.add_combo(label="Channel", default_value=layer.channel, width=SLIDER_W,
+                      items=["C", "M", "Y", "K", "W", "all"], callback=upd("channel"), parent=parent)
+        dpg.add_slider_float(label="Angle", default_value=layer.angle, min_value=0, max_value=360,
+                             width=SLIDER_W, format="%.0f deg", callback=upd("angle"), parent=parent)
+        dpg.add_slider_float(label="Size (px)", default_value=layer.size, min_value=0.5, max_value=50,
+                             width=SLIDER_W, format="%.1f", callback=upd("size"), parent=parent)
         dpg.add_slider_float(label="Frequency (LPI)", default_value=layer.frequency,
-                           min_value=10, max_value=300,
-                           callback=lambda s, a, idx=layer_idx: self._update_layer(idx, "frequency", a),
-                           parent=parent)
-        
-        # Enabled
-        dpg.add_checkbox(label="Enabled", default_value=layer.enabled,
-                       callback=lambda s, a, idx=layer_idx: self._update_layer(idx, "enabled", a),
-                       parent=parent)
-        
-        # Remove
-        dpg.add_button(label="Remove Layer", 
-                      callback=lambda s, a, idx=layer_idx: self._remove_layer(idx),
-                      small=True, parent=parent)
-    
-    def _add_layer(self, sender, app_data) -> None:
+                             min_value=10, max_value=300, width=SLIDER_W, format="%.0f",
+                             callback=upd("frequency"), parent=parent)
+        with dpg.group(horizontal=True, parent=parent):
+            dpg.add_checkbox(label="Enabled", default_value=layer.enabled, callback=upd("enabled"))
+            dpg.add_button(label="Remove Layer", small=True,
+                           callback=lambda s, a, idx=layer_idx: self._remove_layer(idx))
+
+    def _add_layer(self, sender=None, app_data=None) -> None:
         self.filter.add_layer(HalftoneLayer())
-        self._render_layers(dpg.get_item_parent(f"filter_{self.index}_layers"))
-    
-    def _add_cmyk_preset(self, sender, app_data) -> None:
-        cmyk_layers = [
-            HalftoneLayer(pattern=HalftonePattern.ROUND_DOTS, algorithm=ScreeningAlgorithm.AM,
-                         angle=45, size=4, frequency=85, channel="K"),
-            HalftoneLayer(pattern=HalftonePattern.ROUND_DOTS, algorithm=ScreeningAlgorithm.AM,
-                         angle=15, size=4, frequency=85, channel="C"),
-            HalftoneLayer(pattern=HalftonePattern.ROUND_DOTS, algorithm=ScreeningAlgorithm.AM,
-                         angle=75, size=4, frequency=85, channel="M"),
-            HalftoneLayer(pattern=HalftonePattern.ROUND_DOTS, algorithm=ScreeningAlgorithm.AM,
-                         angle=0, size=4, frequency=85, channel="Y"),
-        ]
+        self._render_layers()
+        self._notify_modified()
+
+    def _add_cmyk_preset(self, sender=None, app_data=None) -> None:
         self.filter._layers.clear()
-        for layer in cmyk_layers:
-            self.filter.add_layer(layer)
-        self._render_layers(dpg.get_item_parent(f"filter_{self.index}_layers"))
-    
+        for channel, angle in [("K", 45), ("C", 15), ("M", 75), ("Y", 0)]:
+            self.filter.add_layer(HalftoneLayer(pattern=HalftonePattern.ROUND_DOTS,
+                                                algorithm=ScreeningAlgorithm.AM,
+                                                angle=angle, size=4, frequency=85, channel=channel))
+        self._render_layers()
+        self._notify_modified()
+
     def _remove_layer(self, index: int) -> None:
         self.filter.remove_layer(index)
-        self._render_layers(dpg.get_item_parent(f"filter_{self.index}_layers"))
-    
+        self._render_layers()
+        self._notify_modified()
+
     def _update_layer(self, index: int, attr: str, value: Any) -> None:
-        layer = self.filter.get_layers()[index]
-        setattr(layer, attr, value if attr != "pattern" else HalftonePattern(value))
+        layers = self.filter.get_layers()
+        if not 0 <= index < len(layers):
+            return
+        if attr == "pattern":
+            value = HalftonePattern(value)
+        elif attr == "algorithm":
+            value = ScreeningAlgorithm(value)
+        setattr(layers[index], attr, value)
         self.filter._update_layers_json()
+        if attr in ("pattern", "channel"):
+            self._render_layers()  # header label shows these
+        self._notify_modified()
 
 
 class WhiteInkPanel(FilterControlPanel):
     """Specialized panel for White Ink filter."""
-    
-    def _create_parameters(self, parent: int) -> None:
-        # W1 Channel
-        with dpg.collapsing_header(label="White Channel 1 (W1)", default_open=True, parent=parent):
-            dpg.add_checkbox(label="Enabled", default_value=self.filter.get_param("w1_enabled", True),
-                           callback=lambda s, a: self.on_param_change(self.index, "w1_enabled", a),
-                           parent=parent)
-            dpg.add_combo(label="Mode", items=["invaginate", "extend", "normal"],
-                         default_value=self.filter.get_param("w1_mode", "invaginate"),
-                         callback=lambda s, a: self.on_param_change(self.index, "w1_mode", a),
-                         parent=parent)
-            dpg.add_slider_float(label="Choke (mm)", default_value=self.filter.get_param("w1_choke_mm", 0.2),
-                               min_value=0, max_value=5,
-                               callback=lambda s, a: self.on_param_change(self.index, "w1_choke_mm", a),
-                               parent=parent)
-            dpg.add_slider_float(label="Spread (mm)", default_value=self.filter.get_param("w1_spread_mm", 0),
-                               min_value=0, max_value=5,
-                               callback=lambda s, a: self.on_param_change(self.index, "w1_spread_mm", a),
-                               parent=parent)
-        
-        # W2 Channel
-        with dpg.collapsing_header(label="White Channel 2 (W2)", default_open=True, parent=parent):
-            dpg.add_checkbox(label="Enabled", default_value=self.filter.get_param("w2_enabled", True),
-                           callback=lambda s, a: self.on_param_change(self.index, "w2_enabled", a),
-                           parent=parent)
-            dpg.add_combo(label="Mode", items=["invaginate", "extend", "normal"],
-                         default_value=self.filter.get_param("w2_mode", "extend"),
-                         callback=lambda s, a: self.on_param_change(self.index, "w2_mode", a),
-                         parent=parent)
-            dpg.add_slider_float(label="Choke (mm)", default_value=self.filter.get_param("w2_choke_mm", 0),
-                               min_value=0, max_value=5,
-                               callback=lambda s, a: self.on_param_change(self.index, "w2_choke_mm", a),
-                               parent=parent)
-            dpg.add_slider_float(label="Spread (mm)", default_value=self.filter.get_param("w2_spread_mm", 0.2),
-                               min_value=0, max_value=5,
-                               callback=lambda s, a: self.on_param_change(self.index, "w2_spread_mm", a),
-                               parent=parent)
-        
-        # Common settings
-        dpg.add_separator(parent=parent)
-        dpg.add_slider_float(label="Min White Threshold", default_value=self.filter.get_param("min_threshold", 0.05),
-                           min_value=0, max_value=0.5,
-                           callback=lambda s, a: self.on_param_change(self.index, "min_threshold", a),
-                           parent=parent)
-        dpg.add_text("Density Curve (edit in curve editor)", parent=parent)
-        
-        # Preview mode
-        dpg.add_combo(label="Preview Mode", items=["Composite", "White Only", "Channels", "Fabric Sim"],
-                     default_value=self.filter.get_param("preview_mode", "composite").capitalize(),
-                     callback=lambda s, a: self.on_param_change(self.index, "preview_mode", a.lower()),
-                     parent=parent)
-        
-        # Fabric color for simulation
-        with dpg.group(horizontal=True, parent=parent):
-            dpg.add_color_edit(label="Fabric Color", 
-                             default_value=(25, 25, 25, 255),
-                             alpha_bar=False, parent=parent,
-                             callback=lambda s, a: self.on_param_change(self.index, "fabric_color", a))
+
+    PREVIEW_LABELS = {"composite": "Composite", "white_only": "White only",
+                      "channels": "Channels (R=W1 G=W2)", "fabric_sim": "On fabric"}
+
+    def _channel_controls(self, ch: str, parent) -> None:
+        self._param_widget(parent, f"{ch}_enabled", label=f"Enabled##{ch}")
+        self._param_widget(parent, f"{ch}_mode", label=f"Mode##{ch}")
+        tip("invaginate = shrink white inside the edge (choke)\n"
+            "extend = grow white past the edge (spread)")
+        self._param_widget(parent, f"{ch}_choke_mm", label=f"Choke (mm)##{ch}")
+        self._param_widget(parent, f"{ch}_spread_mm", label=f"Spread (mm)##{ch}")
+
+    def _create_parameters(self, parent) -> None:
+        self._param_widget(parent, "preview_mode", label="Preview", choices_labels=self.PREVIEW_LABELS)
+        with dpg.tree_node(label="White channel 1 (W1)", default_open=True, parent=parent) as n1:
+            self._channel_controls("w1", n1)
+        with dpg.tree_node(label="White channel 2 (W2)", default_open=True, parent=parent) as n2:
+            self._channel_controls("w2", n2)
+        self._param_widget(parent, "min_threshold", label="Min white threshold")
+
+        fr = self.filter.get_param("fabric_color_r", 0.1)
+        fg = self.filter.get_param("fabric_color_g", 0.1)
+        fb = self.filter.get_param("fabric_color_b", 0.1)
+        dpg.add_color_edit(label="Fabric color", no_alpha=True, parent=parent,
+                           default_value=(int(fr * 255), int(fg * 255), int(fb * 255), 255),
+                           callback=self._on_fabric_color)
+        tip("Garment color used by the 'On fabric' preview")
+        # Any other declared params not covered above (e.g. dpi)
+        # ("enabled" duplicates the header's On checkbox; the density curve has no editor yet)
+        shown = {"preview_mode", "min_threshold", "fabric_color_r", "fabric_color_g", "fabric_color_b",
+                 "enabled", "density_curve"}
+        shown |= {f"{c}_{n}" for c in ("w1", "w2") for n in ("enabled", "mode", "choke_mm", "spread_mm")}
+        for p in self.filter.PARAMETERS:
+            if p.name not in shown:
+                self._param_widget(parent, p.name)
+
+    def _on_fabric_color(self, sender, app_data) -> None:
+        r, g, b = _color_to_unit(app_data)
+        self.filter.set_param("fabric_color_r", r)
+        self.filter.set_param("fabric_color_g", g)
+        self.filter.set_param("fabric_color_b", b)
+        self._notify_modified()
 
 
-def create_filter_panel(filter_obj: Filter, index: int,
-                       on_param_change: Callable,
-                       on_enable_change: Callable,
-                       on_remove: Callable) -> FilterControlPanel:
+def create_filter_panel(filter_obj: Filter, index: int, host) -> FilterControlPanel:
     """Factory to create appropriate panel for filter type."""
     if isinstance(filter_obj, ColorTransparencyFilter):
-        return ColorTransparencyPanel(filter_obj, index, on_param_change, on_enable_change, on_remove)
+        cls = ColorTransparencyPanel
     elif isinstance(filter_obj, HalftoneFilter):
-        return HalftonePanel(filter_obj, index, on_param_change, on_enable_change, on_remove)
+        cls = HalftonePanel
     elif isinstance(filter_obj, WhiteInkFilter):
-        return WhiteInkPanel(filter_obj, index, on_param_change, on_enable_change, on_remove)
+        cls = WhiteInkPanel
     else:
-        return FilterControlPanel(filter_obj, index, on_param_change, on_enable_change, on_remove)
+        cls = FilterControlPanel
+    return cls(filter_obj, index, host)

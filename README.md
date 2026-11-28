@@ -66,6 +66,19 @@ Double-click **`start.bat`** in the `ImpresionRip` folder, or from a command lin
 python -m impresionrip.main
 ```
 
+### Experimental modern interface (Qt)
+
+A new interface is being built alongside the classic one: one big canvas with a
+draggable **before | after** divider, dockable Filters and History panels, dark/light theme.
+Double-click **`start_qt.bat`**, or:
+
+```cmd
+python -m impresionrip.qt_ui
+```
+
+Shortcuts: `B` / `S` / `A` before / split / after, `V` cycle, `G` preview on garment color,
+`Ctrl+0` fit, `Ctrl+1` 100%, wheel to zoom, drag to pan, `Esc` stop picking colors.
+
 ### Updating
 
 Double-click **`update.bat`** (runs `git pull`). If an update adds new requirements, run the install again:

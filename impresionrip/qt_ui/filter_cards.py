@@ -479,7 +479,146 @@ class OutputCard(Card):
         self.garment.set_color(settings.garment_color)
 
 
+# ====================================================================== edit (select & paint)
+class EditCard(FilterCard):
+    """Tool palette + options + selection actions for the Edit filter."""
+
+    TOOL_ROWS = [("Select", ["hand", "rect", "ellipse", "lasso", "polygon", "wand"]),
+                 ("Paint", ["brush", "eraser", "bucket", "eyedropper"])]
+
+    def __init__(self, filt, index, host, collapsed=False):
+        super().__init__(filt, index, host, collapsed)
+        tc = host.tools
+        tc.selectionChanged.connect(self._on_selection)   # bound to this card: auto-disconnects
+        tc.colorChanged.connect(self._on_color)
+        tc.sizeChanged.connect(self._on_size)
+
+    def build_body(self, lay: QVBoxLayout) -> None:
+        from PySide6.QtWidgets import QToolButton, QGridLayout
+        from PySide6.QtCore import QSize
+        from impresionrip.qt_ui.tools import TOOL_NAMES, TOOL_HINTS
+        from impresionrip.qt_ui.widgets import themed_icon
+        tc = self.host.tools
+        active = self.host.edit_index == self.index and tc.active
+        current = tc.tool if active else None
+        self._sel_buttons = []
+
+        # ---- tool palette
+        for title, names in self.TOOL_ROWS:
+            row = QWidget()
+            h = QHBoxLayout(row)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(4)
+            lbl = muted(title, wrap=False)
+            lbl.setFixedWidth(44)
+            h.addWidget(lbl)
+            for name in names:
+                b = QToolButton()
+                b.setIcon(themed_icon({"rect": "sel_rect", "ellipse": "sel_ellipse"}.get(name, name)))
+                b.setIconSize(QSize(20, 20))
+                b.setCheckable(True)
+                b.setChecked(current == name or (current is None and False))
+                b.setToolTip(f"{TOOL_NAMES[name]}\n{TOOL_HINTS[name]}")
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.clicked.connect(lambda _=False, n=name: self._pick_tool(n))
+                h.addWidget(b)
+            h.addStretch(1)
+            lay.addWidget(row)
+        hint = QLabel(TOOL_HINTS.get(current, "") if current else
+                      "Pick a tool to start editing. Middle-drag or Space+drag pans while a tool is active.")
+        hint.setObjectName("warn" if current else "muted")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        # ---- options
+        lay.addWidget(section("Tool options"))
+        self._size = SliderRow("Size", 1, 300, tc.size, decimals=0, suffix=" px",
+                               tooltip="Brush / eraser size.  [ and ] change it while painting.")
+        self._size.valueChanged.connect(tc.set_size)
+        lay.addWidget(self._size)
+        tol = SliderRow("Tolerance", 0, 1, tc.tol, decimals=2,
+                        tooltip="Magic wand / paint bucket: how different a color may be and still be included.")
+        tol.valueChanged.connect(lambda v: setattr(tc, "tol", float(v)))
+        lay.addWidget(tol)
+        lay.addWidget(toggle("Contiguous (wand / bucket)", tc.contiguous,
+                             lambda v: setattr(tc, "contiguous", v),
+                             "On: only connected pixels.  Off: every similar pixel in the image."))
+        self._color = ColorButton(tc.color, "Brush / fill color (the eyedropper sets it from the image)")
+        self._color.colorChanged.connect(tc.set_color)
+        lay.addWidget(labeled("Color", self._color))
+
+        # ---- selection
+        has_sel = tc.has_selection() and active
+        lay.addWidget(section("Selection"))
+        lay.addWidget(hrow(small_button("Select all", self._wrap(tc.select_all), "Ctrl+A"),
+                           small_button("Invert", self._wrap(tc.invert), "Ctrl+Shift+I"),
+                           small_button("Deselect", self._wrap(tc.deselect), "Ctrl+D")))
+        acts = [small_button("Delete", self._wrap(tc.delete_selection), "Make the selection transparent (Del)"),
+                small_button("Fill", self._wrap(tc.fill_selection), "Fill the selection with the color"),
+                small_button("Keep only", self._wrap(tc.keep_selection),
+                             "Everything outside the selection becomes transparent")]
+        for b in acts:
+            b.setEnabled(has_sel)
+            self._sel_buttons.append(b)
+        lay.addWidget(hrow(*acts))
+
+        # ---- recorded edits
+        ops = self.filter.get_ops()
+        from impresionrip.core.filters.edit import OP_LABELS
+        lay.addWidget(hrow(section(f"Edits ({len(ops)})"),
+                           *([small_button("Undo last", self._undo_last, "Remove the most recent edit"),
+                              small_button("Clear all", self._clear_all)] if ops else [])))
+        if not ops:
+            lay.addWidget(muted("No edits yet."))
+        for i, op in list(enumerate(ops))[-6:]:
+            lay.addWidget(muted(f"{i + 1}.  {OP_LABELS.get(op.get('op'), op.get('op'))}", wrap=False))
+
+    def _wrap(self, fn):
+        def run():
+            if self.host.edit_index != self.index:
+                self.host.set_edit_tool(self.index, self.host.tools.tool or "hand")
+            fn()
+        return run
+
+    def _pick_tool(self, name: str) -> None:
+        self.host.set_edit_tool(self.index, name)
+
+    def _undo_last(self) -> None:
+        if self.filter.remove_last():
+            self.rebuild_later()
+            self.modified()
+
+    def _clear_all(self) -> None:
+        self.filter.clear_ops()
+        self.rebuild_later()
+        self.modified()
+
+    # ---- live updates from the tool controller
+    def _on_selection(self, has: bool) -> None:
+        active = self.host.edit_index == self.index
+        for b in getattr(self, "_sel_buttons", []):
+            try:
+                b.setEnabled(bool(has and active))
+            except RuntimeError:
+                pass
+
+    def _on_color(self, color) -> None:
+        try:
+            self._color.set_color(color)
+        except (RuntimeError, AttributeError):
+            pass
+
+    def _on_size(self, size) -> None:
+        try:
+            self._size.setValue(size)
+        except (RuntimeError, AttributeError):
+            pass
+
+
 def create_card(filt: Filter, index: int, host, collapsed: bool = False) -> FilterCard:
+    from impresionrip.core.filters import EditFilter
+    if isinstance(filt, EditFilter):
+        return EditCard(filt, index, host, collapsed)
     if isinstance(filt, ColorTransparencyFilter):
         return TransparencyCard(filt, index, host, collapsed)
     if isinstance(filt, HalftoneFilter):

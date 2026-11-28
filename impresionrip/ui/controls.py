@@ -607,8 +607,29 @@ class WhiteInkPanel(FilterControlPanel):
         self._notify_modified()
 
 
+class EditPanel(FilterControlPanel):
+    """Edit (select & paint) filter: the tools live in the new Qt interface; here we only
+    show what's recorded so projects made there still work in the classic UI."""
+
+    def _create_parameters(self, parent) -> None:
+        n = len(self.filter.get_ops())
+        dpg.add_text(f"{n} recorded edit{'s' if n != 1 else ''} (lasso, brush, fill...)", parent=parent)
+        dpg.add_text("Selection and paint tools are in the new interface (start_qt.bat).",
+                     parent=parent, color=HINT, wrap=420)
+        if n:
+            dpg.add_button(label="Clear edits", small=True, parent=parent, callback=self._clear)
+
+    def _clear(self, sender=None, app_data=None) -> None:
+        self.filter.clear_ops()
+        self._rebuild()
+        self._notify_modified()
+
+
 def create_filter_panel(filter_obj: Filter, index: int, host) -> FilterControlPanel:
     """Factory to create appropriate panel for filter type."""
+    from impresionrip.core.filters import EditFilter
+    if isinstance(filter_obj, EditFilter):
+        return EditPanel(filter_obj, index, host)
     if isinstance(filter_obj, ColorTransparencyFilter):
         cls = ColorTransparencyPanel
     elif isinstance(filter_obj, HalftoneFilter):

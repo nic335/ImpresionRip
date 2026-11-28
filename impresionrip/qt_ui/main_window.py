@@ -17,7 +17,8 @@ from PySide6.QtWidgets import (QMainWindow, QApplication, QWidget, QVBoxLayout, 
 
 from impresionrip.core import ImageModel, Project, export_png, export_separations, get_builtin_profiles, PrinterProfile
 from impresionrip.core.filters import (ColorTransparencyFilter, HalftoneFilter, WhiteInkFilter, SharpeningFilter,
-                                       NoiseReductionFilter, InkLimitingFilter, LinearizationFilter)
+                                       NoiseReductionFilter, InkLimitingFilter, LinearizationFilter,
+                                       EditFilter)
 from impresionrip.core.filters.color_transparency import detect_background_color, sample_color
 from impresionrip.core.output import OutputSettings
 from impresionrip.qt_ui import theme as theme_mod
@@ -25,6 +26,7 @@ from impresionrip.qt_ui.theme import THEMES, apply_theme
 from impresionrip.qt_ui.icons import icon
 from impresionrip.qt_ui.canvas import ImageCanvas
 from impresionrip.qt_ui.compare import CompareView
+from impresionrip.qt_ui.tools import ToolController
 from impresionrip.qt_ui.filter_cards import create_card, OutputCard, TransparencyCard, FilterCard
 from impresionrip.qt_ui.history import HistoryList
 from impresionrip.qt_ui.wizard import PrinterWizard
@@ -32,7 +34,7 @@ from impresionrip.qt_ui.widgets import muted
 
 IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp)"
 PROJECT_FILTER = "ImpresionRip project (*.irip)"
-ADDABLE = [("Color to Transparency", ColorTransparencyFilter), ("Halftone / Screening", HalftoneFilter),
+ADDABLE = [("Edit (select & paint)", EditFilter), ("Color to Transparency", ColorTransparencyFilter), ("Halftone / Screening", HalftoneFilter),
            ("White Ink Underbase", WhiteInkFilter), ("Sharpening", SharpeningFilter),
            ("Noise Reduction", NoiseReductionFilter), ("Ink Limiting", InkLimitingFilter),
            ("Linearization", LinearizationFilter)]
@@ -50,6 +52,9 @@ class MainWindow(QMainWindow):
         self.project_path: Optional[str] = None
         self.printer_profile: Optional[PrinterProfile] = None
         self.pick_index = -1
+        self.edit_index = -1                 # Edit filter currently in edit mode
+        self.tools = ToolController(self)
+        self._edit_input_cache = (None, None)
         self.cards: List[FilterCard] = []
         self._collapsed: Dict[int, bool] = {}
         self._snapshot_pending = False
@@ -124,6 +129,15 @@ class MainWindow(QMainWindow):
             c.pickCancelled.connect(self.stop_picking)
             c.zoomChanged.connect(lambda z: self.lbl_zoom.setText(f"{z * 100:.0f}%"))
         self.setCentralWidget(self.stack)
+        # Edit-tool shortcuts: only while the image area has focus (not when typing in a box)
+        ctx = Qt.ShortcutContext.WidgetWithChildrenShortcut
+        for keys, fn in ((("Delete", "Backspace"), lambda: self.tools.delete_selection()),
+                         (("Ctrl+A",), lambda: self.tools.select_all()),
+                         (("Ctrl+D",), lambda: self.tools.deselect()),
+                         (("Ctrl+Shift+I",), lambda: self.tools.invert())):
+            for k in keys:
+                QShortcut(QKeySequence(k), self.stack, activated=lambda f=fn: f() if self.tools.active else None,
+                          context=ctx)
 
     def _build_docks(self) -> None:
         # Filters dock
@@ -231,7 +245,7 @@ class MainWindow(QMainWindow):
             group.addAction(a)
             self.view_actions[mode] = a
         self.view_actions["split"].setChecked(True)
-        QShortcut(QKeySequence("Escape"), self, activated=self.stop_picking)
+        QShortcut(QKeySequence("Escape"), self, activated=self._escape)
 
     def _build_toolbar(self) -> None:
         tb = QToolBar("Main")
@@ -353,6 +367,8 @@ class MainWindow(QMainWindow):
         old.deleteLater()
         self._rebuild_cards()
         self._refresh_history()
+        if self.tools.active:
+            self.tools.refresh_overlay()
 
     # ================================================================== model / processing
     def _on_model_event(self, event: str) -> None:
@@ -400,6 +416,8 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)
         self.lbl_time.setText(f"{dt * 1000:.0f} ms")
         self._commit_snapshot()
+        if self.tools.active and self.tools.selection:
+            self.tools.refresh_overlay()
         self._update_status()
 
     def _commit_snapshot(self) -> None:
@@ -480,6 +498,7 @@ class MainWindow(QMainWindow):
 
     def on_remove(self, index: int) -> None:
         self.stop_picking()
+        self.exit_edit()
         f = self.model.filter_chain.get_filter(index)
         self.model.remove_filter(index)
         self._update_status(f"Removed {f.DISPLAY_NAME if f else 'filter'} — Ctrl+Z to undo")
@@ -488,6 +507,7 @@ class MainWindow(QMainWindow):
         target = index + delta
         if 0 <= target < self.filter_count():
             self.stop_picking()
+            self.exit_edit()
             self.model.move_filter(index, target)
 
     def view_actual_size(self) -> None:
@@ -519,6 +539,74 @@ class MainWindow(QMainWindow):
                 c.set_background(self.model.output.garment_color)
         self._mark_dirty()
 
+    # ---- edit tools (Edit filter) -----------------------------------------------
+    def set_edit_tool(self, index: int, tool: Optional[str]) -> None:
+        f = self.model.filter_chain.get_filter(index)
+        if not isinstance(f, EditFilter) or not self.model.has_image:
+            self._update_status("Open an image first.")
+            return
+        self.stop_picking()
+        old = self.edit_index
+        if old != index:
+            self.tools.deselect()
+        self.edit_index = index
+        self.tools.set_tool(tool or "hand")
+        for i in {old, index}:
+            if self._card(i):
+                self._card(i).rebuild_later()
+        self._view_focus()
+
+    def exit_edit(self) -> None:
+        if self.edit_index < 0 and not self.tools.active:
+            return
+        idx = self.edit_index
+        self.edit_index = -1
+        self.tools.set_tool(None)
+        self.tools.deselect()
+        if self._card(idx):
+            self._card(idx).rebuild_later()
+
+    def _view_focus(self) -> None:
+        (self.compare.right.canvas if self.view_mode == "both" else self.canvas).setFocus()
+
+    def edit_input_image(self):
+        """The image as it enters the active Edit filter (after the filters above it)."""
+        if self.model.original is None or self.edit_index < 0:
+            return self.model.original
+        import json as _json
+        before = self.model.filter_chain.get_all_filters()[:self.edit_index]
+        key = (id(self.model.original), _json.dumps([f.serialize() for f in before], sort_keys=True,
+                                                     default=str))
+        if self._edit_input_cache[0] != key:
+            img = self.model.original.copy()
+            for f in before:
+                if f.enabled:
+                    img = f.process(img)
+            self._edit_input_cache = (key, img)
+        return self._edit_input_cache[1]
+
+    def commit_edit_op(self, op) -> None:
+        f = self.model.filter_chain.get_filter(self.edit_index)
+        if not isinstance(f, EditFilter):
+            return
+        f.add_op(op)
+        if self._card(self.edit_index):
+            self._card(self.edit_index).rebuild_later()
+        self.on_param_change(self.edit_index, None, None)
+        from impresionrip.core.filters.edit import OP_LABELS
+        self._update_status(f"{OP_LABELS.get(op.get('op'), 'Edit')} — Ctrl+Z to undo")
+
+    def tool_status(self, message: str) -> None:
+        self._update_status(message)
+
+    def _escape(self) -> None:
+        if self.pick_index >= 0:
+            self.stop_picking()
+        elif self.tools.active and self.tools.has_selection():
+            self.tools.deselect()
+        elif self.tools.active and self.tools.tool != "hand":
+            self.set_edit_tool(self.edit_index, "hand")
+
     # ---- color picking ---------------------------------------------------------
     def is_picking(self, index: int) -> bool:
         return self.pick_index == index
@@ -533,6 +621,7 @@ class MainWindow(QMainWindow):
             if card:
                 card.rebuild_later()
             return
+        self.exit_edit()
         old = self.pick_index
         self.pick_index = index
         for c in self.all_canvases():
@@ -621,12 +710,14 @@ class MainWindow(QMainWindow):
 
     def undo(self) -> None:
         self.stop_picking()
+        self.exit_edit()
         self._snapshot_pending = False
         if self.model.filter_chain.undo():
             self._after_history_jump("Undo")
 
     def redo(self) -> None:
         self.stop_picking()
+        self.exit_edit()
         self._snapshot_pending = False
         if self.model.filter_chain.redo():
             self._after_history_jump("Redo")
@@ -638,6 +729,7 @@ class MainWindow(QMainWindow):
         self.stop_picking()
         self._snapshot_pending = False
         chain._history_index = index
+        self.exit_edit()
         chain._filters = [chain._deserialize_filter(d) for d in chain._history[index]]
         self._after_history_jump(f"Went back to step {index + 1}")
 
@@ -656,6 +748,7 @@ class MainWindow(QMainWindow):
 
     def new_image(self) -> None:
         self.stop_picking()
+        self.exit_edit()
         self.model.clear()
         self.current_file = None
         self.project_path = None
@@ -665,6 +758,7 @@ class MainWindow(QMainWindow):
 
     def load_image(self, path: str) -> bool:
         self.stop_picking()
+        self.exit_edit()
         if self.model.load_from_file(path):
             self.current_file = path
             self._show_view_page()
@@ -685,6 +779,7 @@ class MainWindow(QMainWindow):
             return
         self._remember_dir(path)
         project = Project.load(path)
+        self.exit_edit()
         if project and project.apply_to_model(self.model):
             self.project_path = path
             self.current_file = project.image_name or path

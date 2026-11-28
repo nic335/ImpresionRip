@@ -41,6 +41,27 @@ _PATHS = {
                '<circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
     "wand": '<path d="M5 19L17 7M15 5l1-2 1 2 2 1-2 1-1 2-1-2-2-1z"/>',
     "split": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 2v20"/>',
+    # ---- edit tools
+    "hand": '<path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12M11 11V4.5a1.5 1.5 0 0 1 3 0V12M14 11.5V6a1.5 1.5 0 0 1 3 0v8'
+            'M8 12.5l-1.6-1.7a1.5 1.5 0 0 0-2.2 2l3.3 4.2A6 6 0 0 0 12.2 19H13a5 5 0 0 0 4-2"/>',
+    "sel_rect": '<rect x="4" y="5" width="16" height="14" rx="1" stroke-dasharray="3 2.5"/>',
+    "sel_ellipse": '<ellipse cx="12" cy="12" rx="8.5" ry="6.5" stroke-dasharray="3 2.5"/>',
+    "lasso": '<path d="M7 17c-2.5-1.3-4-3.2-4-5.3C3 7.4 7 4 12 4s9 3.4 9 7.7-4 7.3-9 7.3c-.9 0-1.8-.1-2.6-.3"/>'
+             '<path d="M9.4 18.7c0 1.4-1 2.3-2.3 2.3S5 20 5 18.8 6 16.6 7.3 16.6s2.1.9 2.1 2.1zM7 21l-.5 2"/>',
+    "polygon": '<path d="M5 18l2-12 11 3-3 9z" stroke-dasharray="3 2.5"/><circle cx="5" cy="18" r="1.3"/>'
+               '<circle cx="7" cy="6" r="1.3"/><circle cx="18" cy="9" r="1.3"/><circle cx="15" cy="18" r="1.3"/>',
+    "brush": '<path d="M18.4 3.6a2 2 0 0 1 2.8 2.8L11 16.6 8.2 13.8z"/>'
+             '<path d="M8.2 13.8c-2 0-3.7 1.5-3.7 3.5 0 1.6-.8 2.5-1.5 2.7 4.5 1 8-1.2 8-3.4"/>',
+    "eraser": '<path d="M7 21h12M16.5 3.5l4 4a1.4 1.4 0 0 1 0 2L11 19H7l-3.5-3.5a1.4 1.4 0 0 1 0-2l11-10a1.4 1.4 0 0 1 2 0z"/>'
+              '<path d="M9.5 8.5l6 6"/>',
+    "bucket": '<path d="M5 12l7-7 7 7-7 7z"/><path d="M5 12h14"/>'
+              '<path d="M20.5 15.5s1.5 2 1.5 3a1.5 1.5 0 0 1-3 0c0-1 1.5-3 1.5-3z"/>',
+    "eyedropper": '<path d="M14.5 4.5l5 5M17 7l-9.5 9.5L4 20l3.5-3.5"/><path d="M12 9.5l2.5 2.5"/>',
+    "select_all": '<rect x="4" y="4" width="16" height="16" rx="1" stroke-dasharray="3 2.5"/>'
+                  '<rect x="8" y="8" width="8" height="8" fill="currentColor" stroke="none"/>',
+    "deselect": '<rect x="4" y="4" width="16" height="16" rx="1" stroke-dasharray="3 2.5"/><path d="M9 9l6 6M15 9l-6 6"/>',
+    "invert_sel": '<rect x="4" y="4" width="16" height="16" rx="1" stroke-dasharray="3 2.5"/>'
+                  '<path d="M4 20L20 4" /><path d="M4 4h16v16z" fill="currentColor" stroke="none" opacity=".45"/>',
 }
 
 

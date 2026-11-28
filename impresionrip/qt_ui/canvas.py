@@ -61,6 +61,13 @@ class ImageCanvas(QGraphicsView):
         self.scene().addItem(self._after_item)
         self.scene().addItem(self._clip)
         self._clip.setZValue(1)
+        # selection overlay (Edit filter) sits above both images
+        self._overlay_item = QGraphicsPixmapItem()
+        self._overlay_item.setZValue(5)
+        self._overlay_item.setTransformationMode(Qt.TransformationMode.FastTransformation)
+        self.scene().addItem(self._overlay_item)
+        self.tool_controller = None   # set while an Edit tool is active
+        self._tool_drag = False
 
         self._before: Optional[np.ndarray] = None
         self._after: Optional[np.ndarray] = None
@@ -101,6 +108,11 @@ class ImageCanvas(QGraphicsView):
         self._update_clip()
         if size_changed:
             self.fit()
+        self.viewport().update()
+
+    def set_overlay(self, image: Optional[QImage]) -> None:
+        """Selection overlay (same size as the image) or None."""
+        self._overlay_item.setPixmap(QPixmap.fromImage(image) if image is not None else QPixmap())
         self.viewport().update()
 
     def set_after(self, after: np.ndarray) -> None:
@@ -302,6 +314,8 @@ class ImageCanvas(QGraphicsView):
             chip("BEFORE", img_rect.left(), False)
         else:
             chip("AFTER", img_rect.left(), False)
+        if self.tool_controller is not None:
+            self.tool_controller.paint(self, painter)
         painter.restore()
 
     # ------------------------------------------------------------------ mouse
@@ -316,6 +330,10 @@ class ImageCanvas(QGraphicsView):
             return x, y
         return None
 
+    def _tool_active(self) -> bool:
+        tc = self.tool_controller
+        return tc is not None and tc.tool not in (None, "hand") and not self._space
+
     def mousePressEvent(self, event) -> None:
         pos = event.position().toPoint()
         if event.button() == Qt.MouseButton.RightButton:
@@ -324,6 +342,11 @@ class ImageCanvas(QGraphicsView):
             return
         if event.button() == Qt.MouseButton.LeftButton and self._near_split(pos):
             self._dragging_split = True
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._tool_active() and self.has_image:
+            self.setFocus()
+            self._tool_drag = True
+            self.tool_controller.press(self, self.mapToScene(pos), event.modifiers())
             return
         if event.button() == Qt.MouseButton.LeftButton and self.picking and not self._space:
             xy = self._image_xy(pos)
@@ -343,6 +366,9 @@ class ImageCanvas(QGraphicsView):
             x_scene = self.mapToScene(pos).x()
             self.set_split(x_scene / max(self._w, 1))
             return
+        if self._tool_drag and self.tool_controller is not None:
+            self.tool_controller.move(self, self.mapToScene(pos))
+            return
         if self._panning:
             d = pos - self._pan_last
             self._pan_last = pos
@@ -354,6 +380,9 @@ class ImageCanvas(QGraphicsView):
             self.viewport().setCursor(Qt.CursorShape.SizeHorCursor)
         elif self.picking:
             self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+        elif self._tool_active():
+            self.viewport().setCursor(self.tool_controller.cursor() or Qt.CursorShape.CrossCursor)
+            self.tool_controller.hover(self, self.mapToScene(pos))
         else:
             self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self.has_image
                                       else Qt.CursorShape.ArrowCursor)
@@ -371,13 +400,26 @@ class ImageCanvas(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
+        if self._tool_drag and event.button() == Qt.MouseButton.LeftButton:
+            self._tool_drag = False
+            if self.tool_controller is not None:
+                self.tool_controller.release(self, self.mapToScene(event.position().toPoint()))
+            return
         self._dragging_split = False
         if self._panning:
             self._panning = False
             self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
         super().mouseReleaseEvent(event)
 
+    def mouseDoubleClickEvent(self, event) -> None:
+        if self._tool_active() and event.button() == Qt.MouseButton.LeftButton:
+            self.tool_controller.double_click(self, self.mapToScene(event.position().toPoint()))
+            return
+        super().mouseDoubleClickEvent(event)
+
     def keyPressEvent(self, event) -> None:
+        if self.tool_controller is not None and self.tool_controller.key(event):
+            return
         if event.key() == Qt.Key.Key_Escape and self.picking:
             self.pickCancelled.emit()
             return

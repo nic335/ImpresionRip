@@ -36,6 +36,16 @@ def describe(prev: List[Dict[str, Any]], cur: List[Dict[str, Any]]) -> str:
         if a.get("enabled") != b.get("enabled"):
             return f"{_name(b)} {'on' if b.get('enabled') else 'off'}"
         pa, pb = a.get("params", {}), b.get("params", {})
+        if b.get("type") == "edit" and pa.get("ops_json") != pb.get("ops_json"):
+            import json
+            from impresionrip.core.filters.edit import OP_LABELS
+            try:
+                oa, ob = json.loads(pa.get("ops_json", "[]")), json.loads(pb.get("ops_json", "[]"))
+            except ValueError:
+                oa, ob = [], []
+            if len(ob) > len(oa):
+                return OP_LABELS.get(ob[-1].get("op"), "Edit")
+            return "Clear edits" if not ob else "Undo edit"
         changed = [k for k in pb if pa.get(k) != pb.get(k)]
         if changed:
             nice = [PARAM_NAMES.get(k, k.replace("_", " ")) for k in changed[:2]]

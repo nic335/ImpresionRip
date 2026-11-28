@@ -7,6 +7,7 @@ from .white_ink import WhiteInkFilter
 from .sharpening import SharpeningFilter
 from .noise_reduction import NoiseReductionFilter
 from .ink_limiting import InkLimitingFilter, LinearizationFilter
+from .edit import EditFilter
 
 # Register filters
 register_filter(ColorTransparencyFilter)
@@ -16,6 +17,7 @@ register_filter(SharpeningFilter)
 register_filter(NoiseReductionFilter)
 register_filter(InkLimitingFilter)
 register_filter(LinearizationFilter)
+register_filter(EditFilter)
 
 __all__ = [
     "Filter",
@@ -33,4 +35,5 @@ __all__ = [
     "NoiseReductionFilter",
     "InkLimitingFilter",
     "LinearizationFilter",
+    "EditFilter",
 ]

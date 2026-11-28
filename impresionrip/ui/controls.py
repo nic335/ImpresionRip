@@ -16,8 +16,10 @@ from __future__ import annotations
 import dearpygui.dearpygui as dpg
 from typing import Dict, Any, Optional
 
+import numpy as np
 from impresionrip.core.filters import (Filter, ColorTransparencyFilter, HalftoneFilter,
                           WhiteInkFilter, HalftonePattern, ScreeningAlgorithm, HalftoneLayer)
+from impresionrip.core.filters.halftone import HALFTONE_PRESETS
 
 
 # Sentinel param name: "the filter was modified directly, please reprocess"
@@ -350,14 +352,21 @@ class HalftonePanel(FilterControlPanel):
         "lines_d45": "Lines 45 deg", "lines_d135": "Lines 135 deg",
         "cross_hatch": "Cross hatch", "bayer": "Bayer dither", "fm_stochastic": "Stochastic (FM)",
     }
-    ALGO_LABELS = {"am": "AM (grid)", "fm": "FM (stochastic)", "hybrid": "Hybrid",
+    ALGO_LABELS = {"am": "AM - dot size varies (classic)", "fm": "FM - dot count varies",
+                   "hybrid": "Hybrid - AM with slight randomness",
                    "error_diffusion": "Error diffusion (uses FM)"}
+    RAMP_W, RAMP_H = 400, 48
 
     def _create_parameters(self, parent) -> None:
-        dpg.add_text("Output is binary: dots are solid, gaps are fully transparent.",
-                     color=HINT, parent=parent, wrap=430)
-        for name in ("dpi", "min_dot", "solid_above", "ink_limit", "global_angle", "invert"):
-            self._param_widget(parent, name)
+        with dpg.group(horizontal=True, parent=parent):
+            dpg.add_text("Dots are solid, gaps are fully transparent.", color=HINT)
+            dpg.add_button(label="View at 100%", small=True,
+                           callback=lambda: getattr(self.host, "_zoom_1_to_1", lambda: None)())
+            tip("Zoom the image views to 1:1 to see the real dots\n"
+                "(the fitted preview is scaled down and blurs them).")
+        self._param_widget(parent, "dpi")
+        self._param_widget(parent, "global_angle", label="Extra angle (all screens)")
+        self._param_widget(parent, "invert", label="Swap dots and gaps")
 
         self._section(parent, "Screens")
         with dpg.group(horizontal=True, parent=parent):
@@ -368,6 +377,7 @@ class HalftonePanel(FilterControlPanel):
         dpg.add_group(tag=f"{self.prefix}_layers", parent=parent)
         self._render_layers()
 
+    # ---- screen list -----------------------------------------------------------
     def _render_layers(self) -> None:
         container = f"{self.prefix}_layers"
         if not dpg.does_item_exist(container):
@@ -376,12 +386,14 @@ class HalftonePanel(FilterControlPanel):
         layers = self.filter.get_layers()
         if not layers:
             dpg.add_text("No screens - add one or use the CMYK preset.", color=HINT, parent=container)
-        dpi = float(self.filter.get_param("dpi", 300))
         for i, layer in enumerate(layers):
             label = (f"Screen {i+1}: {self.PATTERN_LABELS.get(layer.pattern.value, layer.pattern.value)}"
                      f" from {layer.channel}")
             with dpg.tree_node(label=label, default_open=len(layers) <= 2, parent=container) as node:
-                self._create_layer_controls(i, layer, node, dpi)
+                self._create_layer_controls(i, layer, node)
+
+    def _dpi(self) -> float:
+        return float(self.filter.get_param("dpi", 300))
 
     def _combo(self, parent, label, labels: Dict[str, str], value, on_change, help_text=""):
         back = {v: k for k, v in labels.items()}
@@ -390,31 +402,121 @@ class HalftonePanel(FilterControlPanel):
                       callback=lambda s, a: on_change(back.get(a, a)))
         tip(help_text)
 
-    def _create_layer_controls(self, idx: int, layer: HalftoneLayer, parent, dpi: float) -> None:
-        upd = lambda attr: (lambda s, a: self._update_layer(idx, attr, a))
-        self._combo(parent, "Dot size from", self.SOURCE_LABELS, layer.channel,
-                    lambda v: self._update_layer(idx, "channel", v),
-                    "What decides how big the dots are. Fully transparent pixels never get dots.")
-        self._combo(parent, "Pattern", self.PATTERN_LABELS, layer.pattern.value,
-                    lambda v: self._update_layer(idx, "pattern", v))
-        self._combo(parent, "Algorithm", self.ALGO_LABELS, layer.algorithm.value,
-                    lambda v: self._update_layer(idx, "algorithm", v),
-                    "AM = dot size varies on a fixed grid (classic)\n"
-                    "FM = dot count varies, random placement\nHybrid = AM grid with slight randomness")
-        dpg.add_slider_float(label="Frequency (LPI)", default_value=layer.frequency,
-                             min_value=5, max_value=150, width=SLIDER_W, format="%.0f",
-                             callback=upd("frequency"), parent=parent)
-        tip(f"Lines per inch. Lower = bigger, more visible dots.\n"
-            f"At {dpi:.0f} DPI one cell is {dpi / max(layer.frequency, 1):.1f} px.\nCtrl+click to type.")
-        dpg.add_slider_float(label="Angle", default_value=layer.angle, min_value=0, max_value=180,
-                             width=SLIDER_W, format="%.0f deg", callback=upd("angle"), parent=parent)
-        dpg.add_slider_float(label="Grain (px)", default_value=layer.size, min_value=1, max_value=20,
-                             width=SLIDER_W, format="%.1f", callback=upd("size"), parent=parent)
-        tip("Dot cluster size for Stochastic/FM and Bayer patterns (ignored by AM dots)")
+    def _slider(self, parent, idx, attr, label, lo, hi, fmt, help_text, value=None, to_model=None):
+        cur = getattr(self.filter.get_layers()[idx], attr) if value is None else value
+        conv = to_model or (lambda v: v)
+        dpg.add_slider_float(label=f"{label}##{self.prefix}_{idx}_{attr}", default_value=float(cur),
+                             min_value=lo, max_value=hi, format=fmt, width=SLIDER_W, parent=parent,
+                             callback=lambda s, a: self._update_layer(idx, attr, conv(a)))
+        tip(help_text + "\nCtrl+click to type an exact value.")
+
+    def _create_layer_controls(self, idx: int, layer: HalftoneLayer, parent) -> None:
+        dpi = self._dpi()
+
+        # Live ramp: 0% -> 100% tone with this screen's settings, at real pixel size
+        tex = f"{self.prefix}_{idx}_ramp_tex"
+        with dpg.texture_registry():
+            if dpg.does_item_exist(tex):
+                dpg.delete_item(tex)
+            dpg.add_raw_texture(self.RAMP_W, self.RAMP_H, self._ramp_pixels(layer),
+                                format=dpg.mvFormat_Float_rgba, tag=tex)
+        dpg.add_text("Tone 0% -> 100% (actual pixel size):", color=HINT, parent=parent)
+        dpg.add_image(tex, parent=parent)
+        tip("How this screen turns tones into dots. Black = dot, white = empty (transparent).")
+
         with dpg.group(horizontal=True, parent=parent):
-            dpg.add_checkbox(label="Enabled", default_value=layer.enabled, callback=upd("enabled"))
-            dpg.add_button(label="Remove Screen", small=True,
-                           callback=lambda: self._remove_layer(idx))
+            dpg.add_text("Preset:")
+            for name in HALFTONE_PRESETS:
+                dpg.add_button(label=name.split(" ")[0], small=True,
+                               callback=lambda s, a, u: self._apply_preset(u[0], u[1]),
+                               user_data=(idx, name))
+                tip(f"{name}: dot spacing {HALFTONE_PRESETS[name]['spacing']:.0f} px")
+
+        self._section(parent, "Dots")
+        self._slider(parent, idx, "frequency", "Dot spacing (px)", 2.0, 60.0, "%.1f px",
+                     f"Distance between dot centers = the biggest a dot can get.\n"
+                     f"Bigger = coarser, more visible dots. "
+                     f"Currently {layer.frequency:.0f} LPI at {dpi:.0f} DPI.",
+                     value=layer.spacing_px(dpi), to_model=lambda px: dpi / max(px, 0.5))
+        self._slider(parent, idx, "dot_scale", "Dot size %", 25.0, 200.0, "%.0f %%",
+                     "Makes every dot bigger (>100) or smaller (<100) for the same tone.")
+        self._slider(parent, idx, "min_dot", "Smallest dot %", 0.0, 50.0, "%.1f %%",
+                     "Dots smaller than this (as % of a cell) are dropped.\n"
+                     "Raise it if tiny dots don't print or wash out.")
+        self._slider(parent, idx, "max_dot", "Largest dot %", 10.0, 100.0, "%.0f %%",
+                     "Dots never grow past this, so gaps stay open in dark areas\n"
+                     "(unless 'Solid above' makes them solid).")
+        self._slider(parent, idx, "solid_above", "Solid above %", 50.0, 100.0, "%.0f %%",
+                     "Tones at or above this print solid (no pinholes). 100 = never solid.")
+        self._combo(parent, "Shape", self.PATTERN_LABELS, layer.pattern.value,
+                    lambda v: self._update_layer(idx, "pattern", v, rebuild=True))
+        if layer.pattern.value in ("round_dots", "square_dots", "diamond_dots"):
+            self._slider(parent, idx, "stretch", "Stretch (oval)", 1.0, 4.0, "%.2f x",
+                         "1 = round/regular. Higher = elongated dots along the angle.")
+        self._slider(parent, idx, "angle", "Angle", 0.0, 180.0, "%.0f deg",
+                     "Rotation of the dot grid. 45 deg is least visible for single screens.")
+        self._slider(parent, idx, "offset_x", "Shift X", -30.0, 30.0, "%.1f px",
+                     "Moves the dot grid horizontally (e.g. to center dots on a detail).")
+        self._slider(parent, idx, "offset_y", "Shift Y", -30.0, 30.0, "%.1f px",
+                     "Moves the dot grid vertically.")
+
+        self._section(parent, "Tone")
+        self._combo(parent, "Dot size from", self.SOURCE_LABELS, layer.channel,
+                    lambda v: self._update_layer(idx, "channel", v, rebuild=True),
+                    "What decides how big the dots are. Fully transparent pixels never get dots.")
+        self._slider(parent, idx, "contrast", "Contrast", -1.0, 1.0, "%.2f",
+                     "+ = more difference between small and big dots, - = flatter.")
+        self._slider(parent, idx, "midtones", "Midtones", -1.0, 1.0, "%.2f",
+                     "+ = bigger dots in mid tones, - = smaller.")
+        dpg.add_checkbox(label=f"Invert tone##{self.prefix}_{idx}", default_value=layer.invert_tone,
+                         parent=parent, callback=lambda s, a: self._update_layer(idx, "invert_tone", a))
+        tip("Big dots where they would be small, and the other way around.")
+
+        self._section(parent, "Screen type")
+        self._combo(parent, "Algorithm", self.ALGO_LABELS, layer.algorithm.value,
+                    lambda v: self._update_layer(idx, "algorithm", v, rebuild=True))
+        if layer.algorithm.value != "am" or layer.pattern.value in ("bayer", "fm_stochastic"):
+            self._slider(parent, idx, "size", "Grain (px)", 1.0, 20.0, "%.1f px",
+                         "Dot cluster size for FM / Stochastic and Bayer.")
+        with dpg.group(horizontal=True, parent=parent):
+            dpg.add_checkbox(label=f"Enabled##{self.prefix}_{idx}_en", default_value=layer.enabled,
+                             callback=lambda s, a: self._update_layer(idx, "enabled", a))
+            dpg.add_button(label="Remove Screen", small=True, callback=lambda: self._remove_layer(idx))
+
+    # ---- live ramp ---------------------------------------------------------------
+    def _ramp_pixels(self, layer: HalftoneLayer) -> np.ndarray:
+        """Black dots on white for a 0->100% tone ramp, flattened RGBA float."""
+        w, h = self.RAMP_W, self.RAMP_H
+        t = np.repeat(np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :], h, axis=0)
+        if layer.channel == "opacity":
+            t = np.ones_like(t) * np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+        cov = self.filter.apply_dot_limits(self.filter.tone_adjust(t, layer), layer)
+        ink = cov > self.filter._threshold_map(layer, h, w)
+        if self.filter.get_param("invert", False):
+            ink = ~ink
+        img = np.ones((h, w, 4), np.float32)
+        img[ink, :3] = 0.0
+        return img.ravel()
+
+    def _refresh_ramp(self, idx: int) -> None:
+        tex = f"{self.prefix}_{idx}_ramp_tex"
+        layers = self.filter.get_layers()
+        if dpg.does_item_exist(tex) and 0 <= idx < len(layers):
+            dpg.set_value(tex, self._ramp_pixels(layers[idx]))
+
+    # ---- actions -----------------------------------------------------------------
+    def _apply_preset(self, idx: int, name: str) -> None:
+        layers = self.filter.get_layers()
+        if not 0 <= idx < len(layers):
+            return
+        pr = HALFTONE_PRESETS[name]
+        layer = layers[idx]
+        layer.frequency = self._dpi() / pr["spacing"]
+        for k in ("min_dot", "max_dot", "solid_above", "dot_scale"):
+            setattr(layer, k, pr[k])
+        self.filter._update_layers_json()
+        self._render_layers()
+        self._notify_modified()
 
     def _add_layer(self, sender=None, app_data=None) -> None:
         self.filter.add_layer(HalftoneLayer())
@@ -435,7 +537,7 @@ class HalftonePanel(FilterControlPanel):
         self._render_layers()
         self._notify_modified()
 
-    def _update_layer(self, index: int, attr: str, value: Any) -> None:
+    def _update_layer(self, index: int, attr: str, value: Any, rebuild: bool = False) -> None:
         layers = self.filter.get_layers()
         if not 0 <= index < len(layers):
             return
@@ -445,9 +547,14 @@ class HalftonePanel(FilterControlPanel):
             value = ScreeningAlgorithm(value)
         setattr(layers[index], attr, value)
         self.filter._update_layers_json()
-        if attr in ("pattern", "channel"):
-            self._render_layers()  # header label shows these (combos, not sliders mid-drag)
+        if rebuild:
+            self._render_layers()  # combos change which controls are shown
+        else:
+            self._refresh_ramp(index)  # sliders: just redraw the ramp (keeps the drag alive)
         self._notify_modified()
+
+    def _rebuild(self) -> None:
+        super()._rebuild()  # e.g. DPI changed: spacing labels and ramps follow
 
 
 class WhiteInkPanel(FilterControlPanel):

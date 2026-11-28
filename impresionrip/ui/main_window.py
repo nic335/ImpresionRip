@@ -17,8 +17,11 @@ from impresionrip.core.filters import (ColorTransparencyFilter, HalftoneFilter, 
 from impresionrip.ui.image_view import ImageView
 from impresionrip.ui.controls import create_filter_panel, ColorTransparencyPanel, FILTER_MODIFIED
 from impresionrip.ui.project_dialog import WorkflowWizard
+from impresionrip.ui import native_dialogs
 from impresionrip.core.filters.color_transparency import detect_background_color, sample_color
 
+
+VIEWPORT_TITLE = "ImpresionRip - Fabric Printing Processor"
 
 IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"]
 
@@ -80,7 +83,7 @@ class MainWindow:
     # ------------------------------------------------------------------ UI build
     def create_ui(self) -> None:
         """Create the complete UI."""
-        dpg.create_viewport(title="ImpresionRip - Fabric Printing Processor",
+        dpg.create_viewport(title=VIEWPORT_TITLE,
                             width=1400, height=900, resizable=True)
         self._setup_theme()
 
@@ -346,13 +349,14 @@ class MainWindow:
     # ------------------------------------------------------------------ dialogs
     def _show_file_dialog(self, tag: str, callback: Callable[[str], None],
                           extensions: Sequence[str] = (), directory: bool = False,
-                          default_filename: str = "", label: str = "Select File") -> None:
-        """Create and show a modal file dialog. callback receives the chosen path."""
-        if dpg.does_item_exist(tag):
-            dpg.delete_item(tag)
+                          default_filename: str = "", label: str = "Select File",
+                          save: bool = False) -> None:
+        """Show a file dialog. callback receives the chosen path.
 
-        def _cb(sender, app_data):
-            path = (app_data or {}).get("file_path_name", "")
+        Uses the native Windows dialog when available: DearPyGui's own dialog
+        garbles accented names (é, è, ç...) so those files could not be opened.
+        """
+        def _run(path: str) -> None:
             if path:
                 try:
                     callback(path)
@@ -361,6 +365,28 @@ class MainWindow:
                     self._update_status(f"Error: {e}")
 
         start_dir = os.path.dirname(self.current_file) if self.current_file else os.path.expanduser("~")
+
+        plain_exts = [e for e in extensions if e.startswith(".") and "{" not in e]
+        if directory:
+            path = native_dialogs.choose_folder(label, window_title=VIEWPORT_TITLE)
+        elif save:
+            path = native_dialogs.save_file(label, plain_exts, filter_label=label,
+                                            start_dir=start_dir, default_filename=default_filename,
+                                            window_title=VIEWPORT_TITLE)
+        else:
+            path = native_dialogs.open_file(label, plain_exts, filter_label=label,
+                                            start_dir=start_dir, window_title=VIEWPORT_TITLE)
+        if path is not None:  # native dialog was shown ("" means cancelled)
+            _run(path)
+            return
+
+        # Fallback (non-Windows): DearPyGui's built-in dialog
+        if dpg.does_item_exist(tag):
+            dpg.delete_item(tag)
+
+        def _cb(sender, app_data):
+            _run((app_data or {}).get("file_path_name", ""))
+
         kwargs = dict(label=label, directory_selector=directory, show=True, modal=True,
                       width=820, height=500, default_path=start_dir, callback=_cb, tag=tag)
         if default_filename:
@@ -653,7 +679,7 @@ class MainWindow:
         self._show_file_dialog("file_dialog_project_save",
                                lambda p: self._write_project(_ensure_extension(p, ".irip")),
                                extensions=[".irip"], default_filename=default,
-                               label="Save Project As")
+                               label="Save Project As", save=True)
 
     def _export_png(self) -> None:
         if not self.model.has_image:
@@ -669,7 +695,7 @@ class MainWindow:
                 self._update_status("Export failed")
         default = (Path(self.current_file).stem + "_processed") if self.current_file else "output"
         self._show_file_dialog("file_dialog_export_png", do_export, extensions=[".png"],
-                               default_filename=default, label="Export PNG")
+                               default_filename=default, label="Export PNG", save=True)
 
     def _export_separations(self) -> None:
         if not self.model.has_image:

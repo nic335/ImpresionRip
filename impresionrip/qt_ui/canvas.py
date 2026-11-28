@@ -32,6 +32,7 @@ class ImageCanvas(QGraphicsView):
     pixelClicked = Signal(int, int)           # image coords (only while picking)
     pickCancelled = Signal()
     zoomChanged = Signal(float)
+    viewChanged = Signal()                    # zoom or pan changed (for syncing two views)
 
     SPLIT_GRAB_PX = 10
 
@@ -46,6 +47,9 @@ class ImageCanvas(QGraphicsView):
         self.setFrameShape(QGraphicsView.Shape.NoFrame)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._syncing = False
+        self.horizontalScrollBar().valueChanged.connect(self._emit_view_changed)
+        self.verticalScrollBar().valueChanged.connect(self._emit_view_changed)
 
         self._after_item = QGraphicsPixmapItem()
         self._after_item.setTransformationMode(Qt.TransformationMode.FastTransformation)
@@ -185,6 +189,30 @@ class ImageCanvas(QGraphicsView):
         self.scale(z, z)
         self._set_zoom_hints()
         self.zoomChanged.emit(z)
+        self._emit_view_changed()
+
+    def _emit_view_changed(self, *_) -> None:
+        if not self._syncing:
+            self.viewChanged.emit()
+
+    def view_center(self) -> QPointF:
+        """Scene point at the center of the view."""
+        return self.mapToScene(self.viewport().rect().center())
+
+    def sync_view_from(self, other: "ImageCanvas") -> None:
+        """Copy zoom and visible area from another canvas (without echoing back)."""
+        if not (self.has_image and other.has_image):
+            return
+        self._syncing = True
+        try:
+            if abs(self.zoom - other.zoom) > 1e-9:
+                self.resetTransform()
+                self.scale(other.zoom, other.zoom)
+                self._set_zoom_hints()
+                self.zoomChanged.emit(self.zoom)
+            self.centerOn(other.view_center())
+        finally:
+            self._syncing = False
 
     def wheelEvent(self, event) -> None:
         if not self.has_image:
@@ -195,6 +223,7 @@ class ImageCanvas(QGraphicsView):
         self.scale(z / self.zoom, z / self.zoom)
         self._set_zoom_hints()
         self.zoomChanged.emit(self.zoom)
+        self._emit_view_changed()
 
     def _set_zoom_hints(self) -> None:
         smooth = self.zoom < 1.0

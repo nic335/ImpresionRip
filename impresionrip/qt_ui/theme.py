@@ -92,6 +92,9 @@ QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 QFrame#card {{ background: {t.surface}; border: 1px solid {t.border}; border-radius: 12px; }}
 QFrame#card[disabledCard="true"] {{ background: {t.bg}; }}
 QFrame#subcard {{ background: {t.surface2}; border: 1px solid {t.border}; border-radius: 10px; }}
+QWidget#paneHeader {{ background: {t.surface}; border-bottom: 1px solid {t.border}; }}
+QSplitter::handle {{ background: {t.border}; }}
+QSplitter::handle:hover {{ background: {t.accent}; }}
 QLabel#cardTitle {{ font-size: 11pt; font-weight: 600; }}
 QLabel#section {{ color: {t.accent}; font-weight: 600; font-size: 9pt; padding-top: 6px; }}
 QLabel#muted, QLabel[muted="true"] {{ color: {t.muted}; font-size: 9pt; }}

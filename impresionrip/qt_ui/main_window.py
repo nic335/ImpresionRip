@@ -23,7 +23,8 @@ from impresionrip.core.output import OutputSettings
 from impresionrip.qt_ui import theme as theme_mod
 from impresionrip.qt_ui.theme import THEMES, apply_theme
 from impresionrip.qt_ui.icons import icon
-from impresionrip.qt_ui.canvas import ImageCanvas, VIEW_MODES
+from impresionrip.qt_ui.canvas import ImageCanvas
+from impresionrip.qt_ui.compare import CompareView
 from impresionrip.qt_ui.filter_cards import create_card, OutputCard, TransparencyCard, FilterCard
 from impresionrip.qt_ui.history import HistoryList
 from impresionrip.qt_ui.wizard import PrinterWizard
@@ -36,6 +37,8 @@ ADDABLE = [("Color to Transparency", ColorTransparencyFilter), ("Halftone / Scre
            ("Noise Reduction", NoiseReductionFilter), ("Ink Limiting", InkLimitingFilter),
            ("Linearization", LinearizationFilter)]
 DEBOUNCE_MS = 150
+VIEW_MODES = ("before", "split", "after", "both")  # "both" = two panes side by side
+PAGE_WELCOME, PAGE_SINGLE, PAGE_BOTH = 0, 1, 2
 
 
 class MainWindow(QMainWindow):
@@ -111,11 +114,15 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(welcome)
 
         self.canvas = ImageCanvas()
-        self.canvas.pixelHovered.connect(self._on_hover)
-        self.canvas.pixelClicked.connect(self._on_canvas_click)
-        self.canvas.pickCancelled.connect(self.stop_picking)
-        self.canvas.zoomChanged.connect(lambda z: self.lbl_zoom.setText(f"{z * 100:.0f}%"))
         self.stack.addWidget(self.canvas)
+        self.compare = CompareView()
+        self.stack.addWidget(self.compare)
+        self.view_mode = "split"
+        for c in self.all_canvases():
+            c.pixelHovered.connect(self._on_hover)
+            c.pixelClicked.connect(self._on_canvas_click)
+            c.pickCancelled.connect(self.stop_picking)
+            c.zoomChanged.connect(lambda z: self.lbl_zoom.setText(f"{z * 100:.0f}%"))
         self.setCentralWidget(self.stack)
 
     def _build_docks(self) -> None:
@@ -201,22 +208,25 @@ class MainWindow(QMainWindow):
         self.a_undo = self._act("Undo", self.undo, [QKeySequence(K.Undo)], "Undo (Ctrl+Z)", icon_name="undo")
         self.a_redo = self._act("Redo", self.redo, [QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")],
                                 "Redo (Ctrl+Y)", icon_name="redo")
-        self.a_fit = self._act("Fit to window", self.canvas.fit, "Ctrl+0", icon_name="fit")
-        self.a_actual = self._act("Actual pixels (100%)", self.canvas.actual_size, "Ctrl+1", icon_name="actual")
-        self.a_zoom_in = self._act("Zoom in", lambda: self.canvas.zoom_by(1.25),
+        self.a_fit = self._act("Fit to window", lambda: self._view().fit(), "Ctrl+0", icon_name="fit")
+        self.a_actual = self._act("Actual pixels (100%)", lambda: self._view().actual_size(), "Ctrl+1",
+                                  icon_name="actual")
+        self.a_zoom_in = self._act("Zoom in", lambda: self._view().zoom_by(1.25),
                                    [QKeySequence("Ctrl+="), QKeySequence("Ctrl++")], "Zoom in (Ctrl +)",
                                    icon_name="zoom_in")
-        self.a_zoom_out = self._act("Zoom out", lambda: self.canvas.zoom_by(0.8), "Ctrl+-", icon_name="zoom_out")
+        self.a_zoom_out = self._act("Zoom out", lambda: self._view().zoom_by(0.8), "Ctrl+-", icon_name="zoom_out")
         self.a_garment = self._act("Preview on garment color", self._toggle_garment_bg, "G",
                                    "Show transparent areas as the garment color instead of a checkerboard",
                                    checkable=True, icon_name="shirt")
         self.a_theme = self._act("Toggle dark / light", self.toggle_theme, "Ctrl+Shift+T", icon_name="theme")
-        self.a_cycle_view = self._act("Cycle view (before / split / after)", self._cycle_view, "V")
+        self.a_cycle_view = self._act("Cycle view (before / split / after / both)", self._cycle_view, "V")
         self.view_actions: Dict[str, QAction] = {}
         group = QActionGroup(self)
-        for mode, key in zip(VIEW_MODES, ("B", "S", "A")):
-            a = self._act(mode.capitalize(), lambda m=mode: self.set_view_mode(m), key,
-                          f"Show {'the original' if mode == 'before' else 'the result' if mode == 'after' else 'before | after with a draggable divider'}",
+        tips = {"before": "Show the original", "after": "Show the result",
+                "split": "Before | after with a draggable divider",
+                "both": "Original and output side by side; each pane can also show its own divider"}
+        for mode, key in zip(VIEW_MODES, ("B", "S", "A", "D")):
+            a = self._act(mode.capitalize(), lambda m=mode: self.set_view_mode(m), key, tips[mode],
                           checkable=True)
             group.addAction(a)
             self.view_actions[mode] = a
@@ -241,7 +251,7 @@ class MainWindow(QMainWindow):
         self.lbl_zoom_tb = QLabel("")
         tb.addSeparator()
         # segmented view control
-        names = {"before": "segmentFirst", "split": "segment", "after": "segmentLast"}
+        names = {"before": "segmentFirst", "split": "segment", "after": "segment", "both": "segmentLast"}
         for mode in VIEW_MODES:
             b = QToolButton()
             b.setDefaultAction(self.view_actions[mode])
@@ -313,7 +323,8 @@ class MainWindow(QMainWindow):
         self.btn_add.setIcon(icon("plus", t.accent_text))
         self.btn_open_big.setIcon(icon("image", t.accent_text))
         self.btn_open_proj.setIcon(icon("open", t.text))
-        self.canvas.set_canvas_color(t.canvas)
+        for c in self.all_canvases():
+            c.set_canvas_color(t.canvas)
 
     # ================================================================== settings
     def _restore_settings(self) -> None:
@@ -363,8 +374,9 @@ class MainWindow(QMainWindow):
 
     def _process(self) -> None:
         if not self.model.has_image:
-            self.canvas.clear()
-            self.stack.setCurrentIndex(0)
+            for c in self.all_canvases():
+                c.clear()
+            self.stack.setCurrentIndex(PAGE_WELCOME)
             self._commit_snapshot()
             return
         self.progress.setVisible(True)
@@ -380,10 +392,11 @@ class MainWindow(QMainWindow):
             self.progress.setVisible(False)
             return
         dt = time.perf_counter() - t0
-        self.canvas.set_images(self.model.original, self.model.processed)
-        if self.stack.currentIndex() != 1:
-            self.stack.setCurrentIndex(1)
-            QTimer.singleShot(0, self.canvas.fit)
+        first = self.stack.currentIndex() == PAGE_WELCOME
+        self._push_images()
+        if first:
+            self._show_view_page()
+            QTimer.singleShot(0, lambda: self._view().fit())
         self.progress.setVisible(False)
         self.lbl_time.setText(f"{dt * 1000:.0f} ms")
         self._commit_snapshot()
@@ -478,12 +491,32 @@ class MainWindow(QMainWindow):
             self.model.move_filter(index, target)
 
     def view_actual_size(self) -> None:
-        self.canvas.actual_size()
+        self._view().actual_size()
+
+    # ---- views ------------------------------------------------------------------
+    def all_canvases(self) -> List[ImageCanvas]:
+        return [self.canvas] + self.compare.canvases
+
+    def _view(self):
+        """The visible view (single canvas or the two-pane compare view)."""
+        return self.compare if self.view_mode == "both" else self.canvas
+
+    def _push_images(self) -> None:
+        if self.model.original is None:
+            return
+        processed = self.model.processed if not self.model._dirty else None
+        self._view().set_images(self.model.original, processed if processed is not None
+                                else self.model.original)
+
+    def _show_view_page(self) -> None:
+        if self.model.has_image:
+            self.stack.setCurrentIndex(PAGE_BOTH if self.view_mode == "both" else PAGE_SINGLE)
 
     def _on_output_change(self, field: str, value: Any) -> None:
         setattr(self.model.output, field, value)
         if field == "garment_color" and self.a_garment.isChecked():
-            self.canvas.set_background(self.model.output.garment_color)
+            for c in self.all_canvases():
+                c.set_background(self.model.output.garment_color)
         self._mark_dirty()
 
     # ---- color picking ---------------------------------------------------------
@@ -502,8 +535,9 @@ class MainWindow(QMainWindow):
             return
         old = self.pick_index
         self.pick_index = index
-        self.canvas.picking = True
-        self.canvas.setFocus()
+        for c in self.all_canvases():
+            c.picking = True
+        (self.compare.right.canvas if self.view_mode == "both" else self.canvas).setFocus()
         for i in (old, index):
             if self._card(i):
                 self._card(i).rebuild_later()
@@ -514,7 +548,8 @@ class MainWindow(QMainWindow):
             return
         idx = self.pick_index
         self.pick_index = -1
-        self.canvas.picking = False
+        for c in self.all_canvases():
+            c.picking = False
         if self._card(idx):
             self._card(idx).rebuild_later()
         self._update_status("Stopped picking")
@@ -549,16 +584,31 @@ class MainWindow(QMainWindow):
 
     # ================================================================== view
     def set_view_mode(self, mode: str) -> None:
-        self.canvas.set_mode(mode)
+        if mode not in VIEW_MODES:
+            return
+        was_both = self.view_mode == "both"
+        zoom = (self.compare.left.canvas if was_both else self.canvas).zoom
+        self.view_mode = mode
+        if mode != "both":
+            self.canvas.set_mode(mode)
+        if self.model.has_image:
+            self._push_images()
+            self._show_view_page()
+            # carry zoom/position over between the single and two-pane views
+            target = self.compare.left.canvas if mode == "both" else self.canvas
+            source = self.canvas if mode == "both" else self.compare.left.canvas
+            if was_both != (mode == "both") and source.has_image:
+                target.sync_view_from(source)
         self.view_actions[mode].setChecked(True)
 
     def _cycle_view(self) -> None:
-        i = VIEW_MODES.index(self.canvas.mode)
+        i = VIEW_MODES.index(self.view_mode)
         self.set_view_mode(VIEW_MODES[(i + 1) % len(VIEW_MODES)])
 
     def _toggle_garment_bg(self, save: bool = True) -> None:
         on = self.a_garment.isChecked()
-        self.canvas.set_background(self.model.output.garment_color if on else None)
+        for c in self.all_canvases():
+            c.set_background(self.model.output.garment_color if on else None)
         if save:
             self.settings.setValue("garmentBackground", on)
 
@@ -617,7 +667,7 @@ class MainWindow(QMainWindow):
         self.stop_picking()
         if self.model.load_from_file(path):
             self.current_file = path
-            self.stack.setCurrentIndex(1)
+            self._show_view_page()
             self._update_status(f"Loaded {Path(path).name}")
             return True
         QMessageBox.warning(self, "Open image", f"Could not open:\n{path}")
